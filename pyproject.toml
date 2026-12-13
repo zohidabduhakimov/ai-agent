@@ -1,0 +1,6 @@
+[project]
+name = "ai-agent"
+version = "0.1.0"
+description = "Zero-dependency tool-calling AI Agent with Python code execution, safe math calculator, and Web UI"
+requires-python = ">=3.11"
+dependencies = []

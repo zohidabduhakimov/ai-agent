@@ -1,0 +1,100 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from app.tools import (
+    ToolRegistry,
+    calculate,
+    get_current_datetime,
+    list_sandbox_files,
+    read_sandbox_file,
+    run_python,
+    write_sandbox_file,
+)
+
+
+class ToolsTestCase(unittest.TestCase):
+    def test_calculate_basic_and_math_functions(self) -> None:
+        self.assertEqual(calculate("2 + 3 * 4")["result"], 14)
+        self.assertEqual(calculate("sqrt(144) + factorial(5)")["result"], 132.0)
+        res_pi = calculate("round(pi, 2)")
+        self.assertTrue(res_pi["ok"])
+        self.assertEqual(res_pi["result"], 3.14)
+
+    def test_calculate_blocks_unsafe_expressions(self) -> None:
+        for bad in ["__import__('os').system('echo hi')", "open('x')", "'abc'", "2 ** 5000", "factorial(5000)"]:
+            res = calculate(bad)
+            self.assertFalse(res["ok"], f"Expected failure for {bad}")
+
+    def test_calculate_division_by_zero(self) -> None:
+        res = calculate("10 / 0")
+        self.assertFalse(res["ok"])
+        self.assertIn("division by zero", res["error"].lower())
+
+    def test_run_python_executes_and_tracks_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = Path(tmp)
+            res = run_python(
+                "print('salom', 6 * 7)\nwith open('out.txt', 'w', encoding='utf-8') as f:\n    f.write('ok')\n",
+                sandbox_dir=sandbox,
+                timeout_seconds=10,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["returncode"], 0)
+            self.assertIn("salom 42", res["stdout"])
+            self.assertEqual(res["changed_files"], ["out.txt"])
+
+    def test_run_python_strips_api_keys_from_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = Path(tmp)
+            with patch.dict(os.environ, {"GEMINI_API_KEY": "super-secret", "OPENAI_API_KEY": "sk-secret"}):
+                res = run_python(
+                    "import os; print(os.getenv('GEMINI_API_KEY', 'MISSING'), os.getenv('OPENAI_API_KEY', 'MISSING'))",
+                    sandbox_dir=sandbox,
+                    timeout_seconds=10,
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["stdout"].strip(), "MISSING MISSING")
+
+    def test_run_python_enforces_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = Path(tmp)
+            res = run_python("import time; time.sleep(3)", sandbox_dir=sandbox, timeout_seconds=1)
+            self.assertFalse(res["ok"])
+            self.assertIn("timed out", res["error"].lower())
+
+    def test_sandbox_file_operations_and_path_traversal_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = Path(tmp)
+            w = write_sandbox_file("notes/info.txt", "Salom dunyo", sandbox_dir=sandbox)
+            self.assertTrue(w["ok"])
+            r = read_sandbox_file("notes/info.txt", sandbox_dir=sandbox)
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["content"], "Salom dunyo")
+
+            listed = list_sandbox_files(sandbox_dir=sandbox)
+            self.assertEqual([item["path"] for item in listed["files"]], ["notes/info.txt"])
+
+            bad_read = read_sandbox_file("../outside.txt", sandbox_dir=sandbox)
+            bad_write = write_sandbox_file("..\\outside.txt", "x", sandbox_dir=sandbox)
+            self.assertFalse(bad_read["ok"])
+            self.assertFalse(bad_write["ok"])
+
+    def test_datetime_and_registry(self) -> None:
+        dt = get_current_datetime()
+        self.assertTrue(dt["ok"])
+        self.assertIn("local_iso", dt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = ToolRegistry(sandbox_dir=Path(tmp))
+            res = reg.execute("calculate", {"expression": "15 * 3"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["result"], 45)
+            unknown = reg.execute("nonexistent", {})
+            self.assertFalse(unknown["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
