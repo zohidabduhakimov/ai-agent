@@ -16,16 +16,14 @@ const el = {
   loginSubmitBtn: document.getElementById("loginSubmitBtn"),
   logoutBtn: document.getElementById("logoutBtn"),
   sessionsSection: document.getElementById("sessionsSection"),
-  sandboxSection: document.getElementById("sandboxSection"),
   sidebar: document.getElementById("sidebar"),
+  sidebarBackdrop: document.getElementById("sidebarBackdrop"),
   mobileMenuBtn: document.getElementById("mobileMenuBtn"),
+  themeToggleBtn: document.getElementById("themeToggleBtn"),
   statusDot: document.getElementById("statusDot"),
   statusText: document.getElementById("statusText"),
   newChatBtn: document.getElementById("newChatBtn"),
   sessionList: document.getElementById("sessionList"),
-  toolList: document.getElementById("toolList"),
-  sandboxList: document.getElementById("sandboxList"),
-  refreshSandboxBtn: document.getElementById("refreshSandboxBtn"),
   openSettingsBtn: document.getElementById("openSettingsBtn"),
   bannerSettingsBtn: document.getElementById("bannerSettingsBtn"),
   modelPill: document.getElementById("modelPill"),
@@ -54,6 +52,23 @@ const el = {
   presetOllamaBtn: document.getElementById("presetOllamaBtn"),
   settingsError: document.getElementById("settingsError"),
 };
+
+function applyTheme(theme) {
+  const isLight = theme === "light";
+  document.body.classList.toggle("light", isLight);
+  el.themeToggleBtn.textContent = isLight ? "🌙" : "☀";
+  try {
+    localStorage.setItem("ai_agent_theme", isLight ? "light" : "dark");
+  } catch {
+    // Ignore storage failures in restricted modes
+  }
+}
+
+try {
+  applyTheme(localStorage.getItem("ai_agent_theme") || "dark");
+} catch {
+  applyTheme("dark");
+}
 
 function escapeHtml(text) {
   return String(text)
@@ -155,9 +170,6 @@ function renderMarkdownSafe(rawText) {
 function createToolCard(step) {
   const details = document.createElement("details");
   details.className = "tool-card";
-  if (step.name === "run_python") {
-    details.open = true;
-  }
 
   const summary = document.createElement("summary");
   const left = document.createElement("div");
@@ -192,10 +204,10 @@ function createToolCard(step) {
       badge.textContent = "Bajarilmoqda...";
       outPre.textContent = "...";
     } else if (status === "ok") {
-      badge.textContent = `Tayyor (${durationMs ?? 0} ms)`;
+      badge.textContent = `${durationMs ?? 0} ms`;
       outPre.textContent = JSON.stringify(output, null, 2);
     } else {
-      badge.textContent = `Xato (${durationMs ?? 0} ms)`;
+      badge.textContent = `Xato`;
       outPre.textContent = JSON.stringify(output, null, 2);
     }
   }
@@ -212,6 +224,11 @@ function createToolCard(step) {
 
 function scrollToBottom() {
   el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+}
+
+function closeMobileMenu() {
+  el.sidebar.classList.remove("open");
+  el.sidebarBackdrop.classList.add("hidden");
 }
 
 function appendUserMessage(text) {
@@ -279,59 +296,12 @@ async function refreshConfig() {
 
   const isPublicGuest = Boolean(cfg.public_chat_mode && !cfg.auth_enabled);
   el.statusDot.className = "dot " + (ready ? "ok" : "warn");
-  el.statusText.textContent = ready ? "Tayyor" : "API kalit kerak";
+  el.statusText.textContent = ready ? "Tayyor" : "Sozlash kerak";
   el.setupBanner.classList.toggle("hidden", ready || isPublicGuest);
   el.openSettingsBtn.classList.toggle("hidden", isPublicGuest);
-  el.sandboxSection.classList.toggle("hidden", isPublicGuest);
   el.sessionsSection.classList.toggle("hidden", isPublicGuest);
-  el.modelPill.style.cursor = isPublicGuest ? "default" : "pointer";
-  el.modelLabel.textContent = `${cfg.provider === "gemini" ? "Gemini" : "OpenAI"} • ${cfg.model}`;
-
-  if (isPublicGuest) {
-    const cards = document.querySelectorAll(".starter-card");
-    if (cards[0]) {
-      cards[0].setAttribute("data-prompt", "Kvadrat tenglamani yechish uchun Python funksiyasi yozib, tushuntirib ber.");
-      cards[0].querySelector(".starter-title").textContent = "Python kod yordami";
-      cards[0].querySelector(".starter-desc").textContent = "Dasturlash bo'yicha toza kod va tushuntirish olish";
-    }
-    if (cards[3]) {
-      cards[3].setAttribute("data-prompt", "O'zbekistondagi 5 ta tarixiy shahar haqida qisqacha ma'lumot ber.");
-      cards[3].querySelector(".starter-title").textContent = "Bilim va tahlil";
-      cards[3].querySelector(".starter-desc").textContent = "Istalgan mavzuda tezkor va aniq javob olish";
-    }
-  }
-}
-
-async function refreshTools() {
-  const data = await fetchJson("/api/tools");
-  el.toolList.innerHTML = "";
-  for (const tool of data.tools || []) {
-    const span = document.createElement("span");
-    span.className = "tool-pill";
-    span.title = tool.description;
-    span.textContent = tool.name;
-    el.toolList.appendChild(span);
-  }
-}
-
-async function refreshSandbox() {
-  const data = await fetchJson("/api/sandbox");
-  const files = data.files || [];
-  el.sandboxList.innerHTML = "";
-  if (!files.length) {
-    el.sandboxList.innerHTML = '<div class="empty-hint">Fayllar yo\'q</div>';
-    return;
-  }
-  for (const f of files) {
-    const item = document.createElement("div");
-    item.className = "sandbox-item";
-    const name = document.createElement("span");
-    name.textContent = f.path;
-    const size = document.createElement("span");
-    size.textContent = `${f.size_bytes} B`;
-    item.append(name, size);
-    el.sandboxList.appendChild(item);
-  }
+  el.modelPill.classList.toggle("hidden", isPublicGuest);
+  el.modelLabel.textContent = cfg.model;
 }
 
 async function refreshSessions() {
@@ -389,7 +359,7 @@ async function loadSession(sessionId) {
       }
     }
   }
-  el.sidebar.classList.remove("open");
+  closeMobileMenu();
   await refreshSessions();
 }
 
@@ -398,7 +368,7 @@ function startNewChat() {
   el.chatTitle.textContent = "Yangi suhbat";
   el.messages.innerHTML = "";
   el.welcomeScreen.classList.remove("hidden");
-  el.sidebar.classList.remove("open");
+  closeMobileMenu();
   refreshSessions().catch(() => {});
 }
 
@@ -416,7 +386,7 @@ async function sendMessage(prompt) {
 
   const thinkingDiv = document.createElement("div");
   thinkingDiv.className = "thinking-line";
-  thinkingDiv.innerHTML = '<span class="spinner"></span><span>Agent o\'ylamoqda...</span>';
+  thinkingDiv.innerHTML = '<span class="spinner"></span><span>Javob tayyorlanmoqda...</span>';
   slot.contentBox.appendChild(thinkingDiv);
 
   const activeToolCards = new Map();
@@ -469,8 +439,6 @@ async function sendMessage(prompt) {
         if (eventType === "session") {
           state.sessionId = payload.session_id;
           el.chatTitle.textContent = payload.title || "Suhbat";
-        } else if (eventType === "thinking") {
-          thinkingDiv.innerHTML = `<span class="spinner"></span><span>Qadam ${payload.step}: fikrlamoqda...</span>`;
         } else if (eventType === "tool_start") {
           const card = createToolCard(payload);
           activeToolCards.set(payload.call_id, card);
@@ -491,8 +459,8 @@ async function sendMessage(prompt) {
         } else if (eventType === "error") {
           thinkingDiv.remove();
           slot.bubble.classList.add("error-bubble");
-          slot.contentBox.textContent = payload.error || "Noma'lum xatolik yuz berdi.";
-          if (payload.code === "config_error") {
+          slot.contentBox.textContent = payload.error || "Xatolik yuz berdi.";
+          if (payload.code === "config_error" && !(state.config?.public_chat_mode)) {
             el.setupBanner.classList.remove("hidden");
           }
         }
@@ -505,7 +473,7 @@ async function sendMessage(prompt) {
   } finally {
     state.isBusy = false;
     el.sendBtn.disabled = false;
-    await Promise.all([refreshSessions(), refreshSandbox()]).catch(() => {});
+    refreshSessions().catch(() => {});
   }
 }
 
@@ -552,6 +520,11 @@ function openSettingsModal() {
 function closeSettingsModal() {
   el.settingsModal.classList.add("hidden");
 }
+
+el.themeToggleBtn.addEventListener("click", () => {
+  const next = document.body.classList.contains("light") ? "dark" : "light";
+  applyTheme(next);
+});
 
 el.providerSelect.addEventListener("change", toggleProviderFields);
 el.openSettingsBtn.addEventListener("click", openSettingsModal);
@@ -601,15 +574,11 @@ el.settingsForm.addEventListener("submit", async (e) => {
 });
 
 el.newChatBtn.addEventListener("click", startNewChat);
-el.refreshSandboxBtn.addEventListener("click", () => refreshSandbox().catch(() => {}));
-el.mobileMenuBtn.addEventListener("click", () => el.sidebar.classList.toggle("open"));
-
-document.querySelectorAll(".starter-card").forEach((card) => {
-  card.addEventListener("click", () => {
-    const prompt = card.getAttribute("data-prompt");
-    if (prompt) sendMessage(prompt);
-  });
+el.mobileMenuBtn.addEventListener("click", () => {
+  el.sidebar.classList.toggle("open");
+  el.sidebarBackdrop.classList.toggle("hidden", !el.sidebar.classList.contains("open"));
 });
+el.sidebarBackdrop.addEventListener("click", closeMobileMenu);
 
 el.promptInput.addEventListener("input", () => {
   el.promptInput.style.height = "auto";
@@ -644,7 +613,7 @@ async function enterApp() {
   el.loginOverlay.classList.add("hidden");
   el.appShell.classList.remove("hidden");
   el.logoutBtn.classList.toggle("hidden", !state.authEnabled);
-  await Promise.all([refreshConfig(), refreshTools(), refreshSandbox(), refreshSessions()]);
+  await Promise.all([refreshConfig(), refreshSessions()]);
 }
 
 el.loginForm.addEventListener("submit", async (e) => {

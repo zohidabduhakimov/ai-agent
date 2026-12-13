@@ -3,21 +3,23 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AI Agent — Aqlli Kod va Hisob-kitob Yordamchisi</title>
+  <title>AI Agent</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
   <div class="login-overlay hidden" id="loginOverlay">
-    <div class="login-card">
+    <div class="login-card glass">
       <div class="brand">
-        <div class="brand-logo">AI</div>
+        <div class="brand-logo">✦</div>
         <div>
-          <div class="brand-title">AI Agentga kirish</div>
-          <div class="brand-sub">Himoyalangan shaxsiy panel</div>
+          <div class="brand-title">AI Agent</div>
+          <div class="brand-sub">Shaxsiy kirish</div>
         </div>
       </div>
       <div class="form-error hidden" id="loginPublicWarning">
-        Ommaviy serverda <code>AUTH_PASSWORD</code> sozlanmagan. Server muhit o'zgaruvchilariga parol qo'shing.
+        Serverda <code>AUTH_PASSWORD</code> sozlanmagan.
       </div>
       <form id="loginForm" class="login-form">
         <label class="field">
@@ -35,14 +37,16 @@
   </div>
 
   <div class="app-shell hidden" id="appShell">
-    <aside class="sidebar" id="sidebar">
+    <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
+
+    <aside class="sidebar glass" id="sidebar">
       <div class="brand">
-        <div class="brand-logo">AI</div>
+        <div class="brand-logo">✦</div>
         <div>
           <div class="brand-title">AI Agent</div>
           <div class="brand-sub" id="statusBadge">
             <span class="dot" id="statusDot"></span>
-            <span id="statusText">Yuklanmoqda...</span>
+            <span id="statusText">Tayyor</span>
           </div>
         </div>
       </div>
@@ -58,24 +62,9 @@
         </div>
       </div>
 
-      <div class="sidebar-section">
-        <div class="section-header">Faol vositalar (Tools)</div>
-        <div class="tool-pills" id="toolList"></div>
-      </div>
-
-      <div class="sidebar-section" id="sandboxSection">
-        <div class="section-header-row">
-          <span class="section-header">Sandbox fayllar</span>
-          <button class="icon-btn" id="refreshSandboxBtn" title="Yangilash" type="button">↻</button>
-        </div>
-        <div class="sandbox-list" id="sandboxList">
-          <div class="empty-hint">Fayllar yo'q</div>
-        </div>
-      </div>
-
       <div class="sidebar-footer">
         <button class="btn-secondary full-width" id="openSettingsBtn" type="button">
-          ⚙ Sozlamalar va API kalit
+          ⚙ Sozlamalar
         </button>
         <button class="btn-secondary full-width hidden" id="logoutBtn" type="button">
           ↪ Chiqish
@@ -90,7 +79,10 @@
           <h1 class="chat-title" id="chatTitle">Yangi suhbat</h1>
         </div>
         <div class="topbar-right">
-          <button class="model-pill" id="modelPill" type="button" title="Model va sozlamalarni o'zgartirish">
+          <button class="icon-btn theme-btn" id="themeToggleBtn" type="button" title="Mavzuni almashtirish" aria-label="Mavzu">
+            ☀
+          </button>
+          <button class="model-pill hidden" id="modelPill" type="button" title="Model va sozlamalar">
             <span id="modelLabel">gemini-3.5-flash-lite</span>
           </button>
         </div>
@@ -98,51 +90,33 @@
 
       <div class="setup-banner hidden" id="setupBanner">
         <div>
-          <strong>API kaliti hali kiritilmagan.</strong> Agent ishlashi uchun Gemini API kalitini kiriting yoki lokal Ollama sozlang.
+          <strong>API kaliti kiritilmagan.</strong> Ishlash uchun kalitni kiriting.
         </div>
         <button class="btn-primary btn-sm" id="bannerSettingsBtn" type="button">Sozlash</button>
       </div>
 
       <section class="chat-scroll" id="chatScroll">
         <div class="welcome-screen" id="welcomeScreen">
-          <div class="welcome-badge">Tool-Calling + Python Sandbox</div>
-          <h2>Salom! Men sizning AI Agentingizman.</h2>
-          <p>
-            Savollaringizga javob beraman, aniq matematik hisob-kitoblar qilaman,
-            Python kod yozib sandbox ichida ishga tushiraman va natijalarni tekshiraman.
-          </p>
-          <div class="starter-grid">
-            <button class="starter-card" type="button" data-prompt="1 dan 1000 gacha bo'lgan tub sonlar nechta va ularning yig'indisi qancha? Python bilan hisoblab ber.">
-              <span class="starter-title">Tub sonlar tahlili</span>
-              <span class="starter-desc">Python kod yozib 1..1000 oralig'idagi tub sonlarni hisoblash</span>
-            </button>
-            <button class="starter-card" type="button" data-prompt="Agar oyiga 2 500 000 so'mdan yillik 22% murakkab foiz bilan 3 yil jamg'arsam jami qancha bo'ladi?">
-              <span class="starter-title">Moliyaviy hisob-kitob</span>
-              <span class="starter-desc">Murakkab foiz formulasini aniq hisoblash</span>
-            </button>
-            <button class="starter-card" type="button" data-prompt="Hozirgi sana va vaqtni ayt hamda 2027-yil 1-yanvargacha necha kun qolganini hisobla.">
-              <span class="starter-title">Sana va vaqt</span>
-              <span class="starter-desc">Joriy vaqtni olib kunlar farqini hisoblash</span>
-            </button>
-            <button class="starter-card" type="button" data-prompt="Sandbox papkasida 15 ta mahsulot uchun namuna savdo CSV fayli yaratib, o'rtacha va eng katta savdoni topib ber.">
-              <span class="starter-title">CSV va ma'lumot tahlili</span>
-              <span class="starter-desc">Sandboxda fayl yaratish va Python orqali tahlil qilish</span>
-            </button>
-          </div>
+          <div class="welcome-orb" aria-hidden="true">✦</div>
+          <h2>Salom! Qanday yordam bera olaman?</h2>
+          <p>Savolingizni yozing — darhol javob beraman.</p>
         </div>
 
         <div class="messages" id="messages"></div>
       </section>
 
       <footer class="composer-wrap">
-        <form class="composer" id="chatForm">
+        <form class="composer glass" id="chatForm">
           <textarea
             id="promptInput"
             rows="1"
-            placeholder="Savol yozing yoki Python vazifa bering... (Enter — yuborish, Shift+Enter — yangi qator)"
+            placeholder="Xabar yozing..."
           ></textarea>
-          <button class="send-btn" id="sendBtn" type="submit" aria-label="Yuborish">
-            Yuborish ↑
+          <button class="send-btn" id="sendBtn" type="submit" aria-label="Yuborish" title="Yuborish">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 19V5" />
+              <path d="m5 12 7-7 7 7" />
+            </svg>
           </button>
         </form>
       </footer>
@@ -150,9 +124,9 @@
   </div>
 
   <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true">
-    <div class="modal-card">
+    <div class="modal-card glass">
       <div class="modal-header">
-        <h2>Agent Sozlamalari</h2>
+        <h2>Sozlamalar</h2>
         <button class="icon-btn" id="closeSettingsBtn" type="button">✕</button>
       </div>
       <form id="settingsForm" class="modal-body">
@@ -160,7 +134,7 @@
           <span>AI Provayder</span>
           <select id="providerSelect">
             <option value="gemini">Google Gemini API</option>
-            <option value="openai_compatible">OpenAI / Lokal Ollama (OpenAI-mos)</option>
+            <option value="openai_compatible">OpenAI / Lokal Ollama</option>
           </select>
         </label>
 
@@ -180,7 +154,7 @@
               autocomplete="off"
             />
             <small class="help-text">
-              Bepul kalit olish:
+              Kalit olish:
               <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
                 Google AI Studio
               </a>
@@ -202,7 +176,7 @@
             </div>
           </label>
           <label class="field">
-            <span>OpenAI API Key (Ollama uchun shart emas)</span>
+            <span>OpenAI API Key</span>
             <input
               type="password"
               id="openaiKeyInput"
