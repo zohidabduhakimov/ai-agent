@@ -4,7 +4,7 @@ import time
 from typing import Any, Callable, Protocol
 
 from app.config import AppSettings
-from app.providers import LLMProvider, ToolCallRequest, build_provider
+from app.providers import LLMProvider, ToolCallRequest, build_provider, normalize_attachments
 from app.storage import AgentSession, SQLiteSessionStore
 from app.tools import ToolRegistry
 
@@ -93,6 +93,9 @@ class SessionStoreProtocol(Protocol):
     def delete(self, session_id: str) -> bool:
         ...
 
+    def truncate_history(self, session_id: str, keep_count: int) -> None:
+        ...
+
 
 SessionStore = SQLiteSessionStore
 EventCallback = Callable[[dict[str, Any]], None]
@@ -134,25 +137,39 @@ class AgentEngine:
         *,
         session_id: str | None = None,
         preferences: dict[str, Any] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        truncate_to: int | None = None,
         on_event: EventCallback | None = None,
     ) -> dict[str, Any]:
         """Run a full user turn, executing any requested tools up to max_tool_steps."""
+        clean_attachments = normalize_attachments(attachments)
         prompt = user_prompt.strip()
-        if not prompt:
+        if not prompt and not clean_attachments:
             raise ValueError("Prompt cannot be empty.")
+
+        turn_started = time.perf_counter()
+        if truncate_to is not None and session_id:
+            self.sessions.truncate_history(session_id, truncate_to)
 
         session = self.sessions.get_or_create(session_id)
         new_title: str | None = None
         if not session.history:
-            new_title = prompt[:48] + ("..." if len(prompt) > 48 else "")
+            title_seed = prompt or (clean_attachments[0]["name"] if clean_attachments else "Yangi suhbat")
+            new_title = title_seed[:48] + ("..." if len(title_seed) > 48 else "")
             session.title = new_title
 
         emit = on_event or (lambda _evt: None)
         emit({"type": "session", "session_id": session.id, "title": session.title})
 
         active_system_prompt = self.resolve_system_prompt(preferences)
-        provider_messages = self.provider.build_messages(session.history, prompt)
+        if clean_attachments:
+            provider_messages = self.provider.build_messages(
+                session.history, prompt, attachments=clean_attachments
+            )
+        else:
+            provider_messages = self.provider.build_messages(session.history, prompt)
         tool_steps: list[dict[str, Any]] = []
+        usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         final_text = ""
 
         for step_num in range(1, self.settings.max_tool_steps + 1):
@@ -162,6 +179,8 @@ class AgentEngine:
                 system_prompt=active_system_prompt,
                 tools=self.registry.specs,
             )
+            for key in usage_totals:
+                usage_totals[key] += int(turn.usage.get(key, 0) or 0)
 
             if not turn.tool_calls:
                 final_text = turn.text
@@ -201,19 +220,30 @@ class AgentEngine:
                     "Maksimal qadamlar soniga yetildi. Oxirgi vosita natijalarini yuqoridan ko'rishingiz mumkin."
                 )
 
+        stored_user_text = prompt
+        if clean_attachments:
+            notes = ", ".join(
+                f"{'rasm' if a['kind'] == 'image' else 'fayl'}: {a['name']}"
+                for a in clean_attachments
+            )
+            stored_user_text = f"{prompt}\n\n[Biriktirilgan: {notes}]".strip()
+
         self.sessions.append_turn(
             session.id,
-            user_text=prompt,
+            user_text=stored_user_text,
             assistant_text=final_text,
             tool_steps=tool_steps,
             title=new_title,
         )
 
+        elapsed_ms = round((time.perf_counter() - turn_started) * 1000, 1)
         result = {
             "session_id": session.id,
             "title": session.title,
             "reply": final_text,
             "tool_steps": tool_steps,
+            "elapsed_ms": elapsed_ms,
+            "usage": usage_totals,
         }
         emit({"type": "done", **result})
         return result

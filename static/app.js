@@ -17,6 +17,10 @@ const DEFAULT_PREFS = {
   language: "auto",
 };
 
+const MAX_ATTACHMENTS = 3;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
 function loadPrefs() {
   try {
     const raw = localStorage.getItem("ai_agent_prefs");
@@ -31,7 +35,7 @@ function savePrefs(prefs) {
   try {
     localStorage.setItem("ai_agent_prefs", JSON.stringify(prefs));
   } catch {
-    // Ignore storage restrictions
+    // Ignore restricted storage
   }
 }
 
@@ -42,6 +46,13 @@ const state = {
   authEnabled: false,
   prefs: loadPrefs(),
   transcript: [],
+  sessionsCache: [],
+  pendingAttachments: [],
+  abortController: null,
+  recognition: null,
+  isRecording: false,
+  totalTokens: 0,
+  editTruncateTo: null,
 };
 
 const el = {
@@ -55,14 +66,20 @@ const el = {
   loginSubmitBtn: document.getElementById("loginSubmitBtn"),
   logoutBtn: document.getElementById("logoutBtn"),
   sessionsSection: document.getElementById("sessionsSection"),
+  sessionSearchInput: document.getElementById("sessionSearchInput"),
   sidebar: document.getElementById("sidebar"),
   sidebarBackdrop: document.getElementById("sidebarBackdrop"),
   mobileMenuBtn: document.getElementById("mobileMenuBtn"),
+  cmdPaletteBtn: document.getElementById("cmdPaletteBtn"),
+  commandPalette: document.getElementById("commandPalette"),
+  paletteSearchInput: document.getElementById("paletteSearchInput"),
+  paletteList: document.getElementById("paletteList"),
   stylePopoverBtn: document.getElementById("stylePopoverBtn"),
   stylePopover: document.getElementById("stylePopover"),
   quickThemeGrid: document.getElementById("quickThemeGrid"),
   modalThemeGrid: document.getElementById("modalThemeGrid"),
   exportChatBtn: document.getElementById("exportChatBtn"),
+  shareLinkBtn: document.getElementById("shareLinkBtn"),
   statusDot: document.getElementById("statusDot"),
   statusText: document.getElementById("statusText"),
   ownerFootnote: document.getElementById("ownerFootnote"),
@@ -78,9 +95,15 @@ const el = {
   welcomeScreen: document.getElementById("welcomeScreen"),
   messages: document.getElementById("messages"),
   chatScroll: document.getElementById("chatScroll"),
+  composerShell: document.getElementById("composerShell"),
+  attachmentTray: document.getElementById("attachmentTray"),
+  fileInput: document.getElementById("fileInput"),
+  attachBtn: document.getElementById("attachBtn"),
+  micBtn: document.getElementById("micBtn"),
   chatForm: document.getElementById("chatForm"),
   promptInput: document.getElementById("promptInput"),
   sendBtn: document.getElementById("sendBtn"),
+  stopBtn: document.getElementById("stopBtn"),
   settingsModal: document.getElementById("settingsModal"),
   closeSettingsBtn: document.getElementById("closeSettingsBtn"),
   cancelSettingsBtn: document.getElementById("cancelSettingsBtn"),
@@ -94,6 +117,9 @@ const el = {
   soundToggle: document.getElementById("soundToggle"),
   toneSelect: document.getElementById("toneSelect"),
   languageSelect: document.getElementById("languageSelect"),
+  statMessages: document.getElementById("statMessages"),
+  statWords: document.getElementById("statWords"),
+  statTokens: document.getElementById("statTokens"),
   modalExportBtn: document.getElementById("modalExportBtn"),
   modalClearBtn: document.getElementById("modalClearBtn"),
   agentOwnerInput: document.getElementById("agentOwnerInput"),
@@ -192,18 +218,104 @@ function escapeHtml(text) {
     .replaceAll("'", "&#39;");
 }
 
-function renderInlineMarkdown(rawLine) {
-  return String(rawLine)
-    .split(/(`[^`]+`)/g)
+function formatInlineSafe(rawLine) {
+  const parts = String(rawLine).split(/(`[^`]+`)/g);
+  return parts
     .map((part) => {
       if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
         return `<code>${escapeHtml(part.slice(1, -1))}</code>`;
       }
-      return escapeHtml(part)
+      let safe = escapeHtml(part);
+      // Markdown links [text](https://...)
+      safe = safe.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => {
+        return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      });
+      // Bare URLs
+      safe = safe.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (_m, prefix, url) => {
+        return `${prefix}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;
+      });
+      safe = safe
         .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
         .replace(/\*([^*]+)\*/g, "<em>$1</em>");
+      return safe;
     })
     .join("");
+}
+
+function highlightCodeInto(preEl, codeText) {
+  const tokenRegex =
+    /(#[^\n]*|\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:def|class|return|import|from|as|if|elif|else|for|while|in|try|except|finally|with|async|await|yield|lambda|const|let|var|function|export|true|false|null|True|False|None|and|or|not)\b|\b\d+(?:\.\d+)?\b)/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenRegex.exec(codeText)) !== null) {
+    if (match.index > lastIndex) {
+      preEl.appendChild(document.createTextNode(codeText.slice(lastIndex, match.index)));
+    }
+    const token = match[0];
+    const span = document.createElement("span");
+    if (token.startsWith("#") || token.startsWith("//") || token.startsWith("/*")) {
+      span.className = "tok-com";
+    } else if (token.startsWith('"') || token.startsWith("'")) {
+      span.className = "tok-str";
+    } else if (/^\d/.test(token)) {
+      span.className = "tok-num";
+    } else {
+      span.className = "tok-kw";
+    }
+    span.textContent = token;
+    preEl.appendChild(span);
+    lastIndex = tokenRegex.lastIndex;
+  }
+  if (lastIndex < codeText.length) {
+    preEl.appendChild(document.createTextNode(codeText.slice(lastIndex)));
+  }
+}
+
+function parseTableBlock(lines) {
+  if (lines.length < 2) return null;
+  if (!lines.every((l) => l.trim().includes("|"))) return null;
+  const splitRow = (line) =>
+    line
+      .trim()
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((cell) => cell.trim());
+
+  const headers = splitRow(lines[0]);
+  const separator = splitRow(lines[1]);
+  if (separator.length !== headers.length || !separator.every((c) => /^:?-{2,}:?$/.test(c))) {
+    return null;
+  }
+
+  const wrap = document.createElement("div");
+  wrap.className = "table-wrap";
+  const table = document.createElement("table");
+
+  const thead = document.createElement("thead");
+  const headTr = document.createElement("tr");
+  for (const h of headers) {
+    const th = document.createElement("th");
+    th.innerHTML = formatInlineSafe(h);
+    headTr.appendChild(th);
+  }
+  thead.appendChild(headTr);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const rowLine of lines.slice(2)) {
+    const cells = splitRow(rowLine);
+    const tr = document.createElement("tr");
+    for (let idx = 0; idx < headers.length; idx++) {
+      const td = document.createElement("td");
+      td.innerHTML = formatInlineSafe(cells[idx] ?? "");
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  return wrap;
 }
 
 function renderMarkdownSafe(rawText) {
@@ -220,13 +332,31 @@ function renderMarkdownSafe(rawText) {
       const blocks = textChunk.split(/\n{2,}/);
       for (const block of blocks) {
         const lines = block.split("\n");
+        const tableEl = parseTableBlock(lines);
+        if (tableEl) {
+          container.appendChild(tableEl);
+          continue;
+        }
+        if (lines.length === 1 && /^#{1,3}\s+/.test(lines[0])) {
+          const level = lines[0].match(/^(#{1,3})\s+/)[1].length;
+          const h = document.createElement(`h${level}`);
+          h.innerHTML = formatInlineSafe(lines[0].replace(/^#{1,3}\s+/, ""));
+          container.appendChild(h);
+          continue;
+        }
+        if (lines.every((l) => /^\s*>\s?/.test(l))) {
+          const bq = document.createElement("blockquote");
+          bq.innerHTML = lines.map((l) => formatInlineSafe(l.replace(/^\s*>\s?/, ""))).join("<br>");
+          container.appendChild(bq);
+          continue;
+        }
         const isUnordered = lines.every((l) => /^\s*[-*]\s+/.test(l));
         const isOrdered = lines.every((l) => /^\s*\d+\.\s+/.test(l));
         if (isUnordered) {
           const ul = document.createElement("ul");
           for (const line of lines) {
             const li = document.createElement("li");
-            li.innerHTML = renderInlineMarkdown(line.replace(/^\s*[-*]\s+/, ""));
+            li.innerHTML = formatInlineSafe(line.replace(/^\s*[-*]\s+/, ""));
             ul.appendChild(li);
           }
           container.appendChild(ul);
@@ -234,13 +364,13 @@ function renderMarkdownSafe(rawText) {
           const ol = document.createElement("ol");
           for (const line of lines) {
             const li = document.createElement("li");
-            li.innerHTML = renderInlineMarkdown(line.replace(/^\s*\d+\.\s+/, ""));
+            li.innerHTML = formatInlineSafe(line.replace(/^\s*\d+\.\s+/, ""));
             ol.appendChild(li);
           }
           container.appendChild(ol);
         } else {
           const p = document.createElement("p");
-          p.innerHTML = lines.map((l) => renderInlineMarkdown(l)).join("<br>");
+          p.innerHTML = lines.map((l) => formatInlineSafe(l)).join("<br>");
           container.appendChild(p);
         }
       }
@@ -272,7 +402,7 @@ function renderMarkdownSafe(rawText) {
 
       header.append(langSpan, copyBtn);
       const pre = document.createElement("pre");
-      pre.textContent = codeText;
+      highlightCodeInto(pre, codeText);
       wrapper.append(header, pre);
       container.appendChild(wrapper);
     }
@@ -335,25 +465,105 @@ function createToolCard(step) {
   return { element: details, setStatus };
 }
 
-function attachMessageCopyButton(bubble, rawText) {
+function countWords(text) {
+  const clean = String(text || "").trim();
+  return clean ? clean.split(/\s+/).length : 0;
+}
+
+function updateStatsUI() {
+  const msgCount = state.transcript.length;
+  const wordCount = state.transcript.reduce((acc, item) => acc + countWords(item.text), 0);
+  el.statMessages.textContent = String(msgCount);
+  el.statWords.textContent = String(wordCount);
+  el.statTokens.textContent = String(state.totalTokens);
+  el.exportChatBtn.classList.toggle("hidden", msgCount === 0);
+}
+
+function buildAssistantFooter(bubble, rawText, metaInfo = {}, userIndexForRegen = null) {
   if (!rawText) return;
+  const footer = document.createElement("div");
+  footer.className = "msg-footer";
+
+  const meta = document.createElement("span");
+  meta.className = "msg-meta";
+  const parts = [];
+  if (metaInfo.elapsedMs) {
+    parts.push(`⏱ ${(metaInfo.elapsedMs / 1000).toFixed(1)}s`);
+  }
+  const words = countWords(rawText);
+  if (words) {
+    parts.push(`${words} so'z`);
+  }
+  const totalTok = metaInfo.usage?.total_tokens || 0;
+  if (totalTok > 0) {
+    parts.push(`${totalTok} token`);
+  }
+  meta.textContent = parts.join(" • ");
+
   const actions = document.createElement("div");
   actions.className = "msg-actions";
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "msg-copy-btn";
-  btn.textContent = "Nusxalash";
-  btn.addEventListener("click", async () => {
+
+  if ("speechSynthesis" in window) {
+    const speakBtn = document.createElement("button");
+    speakBtn.type = "button";
+    speakBtn.className = "msg-copy-btn";
+    speakBtn.textContent = "🔊 O'qish";
+    speakBtn.addEventListener("click", () => {
+      if (speakBtn.classList.contains("speaking")) {
+        window.speechSynthesis.cancel();
+        speakBtn.classList.remove("speaking");
+        speakBtn.textContent = "🔊 O'qish";
+        return;
+      }
+      window.speechSynthesis.cancel();
+      document.querySelectorAll(".msg-copy-btn.speaking").forEach((b) => {
+        b.classList.remove("speaking");
+        b.textContent = "🔊 O'qish";
+      });
+      const plain = rawText.replace(/```[\s\S]*?```/g, " kod bloki ").replace(/[#*_`>]/g, "");
+      const utter = new SpeechSynthesisUtterance(plain);
+      if (state.prefs.language === "en") utter.lang = "en-US";
+      else if (state.prefs.language === "ru") utter.lang = "ru-RU";
+      else utter.lang = "uz-UZ";
+      utter.onend = () => {
+        speakBtn.classList.remove("speaking");
+        speakBtn.textContent = "🔊 O'qish";
+      };
+      utter.onerror = utter.onend;
+      speakBtn.classList.add("speaking");
+      speakBtn.textContent = "■ To'xtat";
+      window.speechSynthesis.speak(utter);
+    });
+    actions.appendChild(speakBtn);
+  }
+
+  if (userIndexForRegen !== null && userIndexForRegen >= 0) {
+    const regenBtn = document.createElement("button");
+    regenBtn.type = "button";
+    regenBtn.className = "msg-copy-btn";
+    regenBtn.textContent = "↻ Qayta";
+    regenBtn.title = "Qaytadan javob olish";
+    regenBtn.addEventListener("click", () => regenerateFromIndex(userIndexForRegen));
+    actions.appendChild(regenBtn);
+  }
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "msg-copy-btn";
+  copyBtn.textContent = "Nusxalash";
+  copyBtn.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(rawText);
-      btn.textContent = "Nusxalandi ✓";
-      setTimeout(() => (btn.textContent = "Nusxalash"), 1400);
+      copyBtn.textContent = "Nusxalandi ✓";
+      setTimeout(() => (copyBtn.textContent = "Nusxalash"), 1400);
     } catch {
-      btn.textContent = "Xato";
+      copyBtn.textContent = "Xato";
     }
   });
-  actions.appendChild(btn);
-  bubble.appendChild(actions);
+  actions.appendChild(copyBtn);
+
+  footer.append(meta, actions);
+  bubble.appendChild(footer);
 }
 
 function scrollToBottom() {
@@ -365,27 +575,139 @@ function closeMobileMenu() {
   el.sidebarBackdrop.classList.add("hidden");
 }
 
-function updateExportVisibility() {
-  el.exportChatBtn.classList.toggle("hidden", state.transcript.length === 0);
+function renderAttachmentTray() {
+  el.attachmentTray.innerHTML = "";
+  el.attachmentTray.classList.toggle("hidden", state.pendingAttachments.length === 0);
+  state.pendingAttachments.forEach((att, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "att-chip";
+    if (att.kind === "image" && att.previewUrl) {
+      const img = document.createElement("img");
+      img.className = "att-thumb";
+      img.src = att.previewUrl;
+      img.alt = att.name;
+      chip.appendChild(img);
+    } else {
+      const icon = document.createElement("span");
+      icon.textContent = "📄";
+      chip.appendChild(icon);
+    }
+    const name = document.createElement("span");
+    name.className = "att-name";
+    name.textContent = att.name;
+    const rem = document.createElement("button");
+    rem.type = "button";
+    rem.className = "att-remove";
+    rem.textContent = "✕";
+    rem.addEventListener("click", () => {
+      state.pendingAttachments.splice(idx, 1);
+      renderAttachmentTray();
+    });
+    chip.append(name, rem);
+    el.attachmentTray.appendChild(chip);
+  });
 }
 
-function appendUserMessage(text, record = true) {
+async function addFiles(fileList) {
+  for (const file of Array.from(fileList || [])) {
+    if (state.pendingAttachments.length >= MAX_ATTACHMENTS) {
+      alert(`Eng ko'pi bilan ${MAX_ATTACHMENTS} ta fayl biriktirish mumkin.`);
+      break;
+    }
+    if (ALLOWED_IMAGE_MIMES.has(file.type)) {
+      if (file.size > MAX_IMAGE_BYTES) {
+        alert(`${file.name}: rasm hajmi 5 MB dan katta.`);
+        continue;
+      }
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("Faylni o'qib bo'lmadi"));
+        reader.readAsDataURL(file);
+      });
+      const base64 = dataUrl.split(",")[1] || "";
+      state.pendingAttachments.push({
+        kind: "image",
+        name: file.name || "rasm.png",
+        mime_type: file.type,
+        data: base64,
+        previewUrl: dataUrl,
+      });
+    } else if (file.size <= 250_000) {
+      const text = await file.text();
+      state.pendingAttachments.push({
+        kind: "text",
+        name: file.name || "fayl.txt",
+        text,
+      });
+    } else {
+      alert(`${file.name}: qo'llab-quvvatlanmaydigan format yoki hajm juda katta.`);
+    }
+  }
+  renderAttachmentTray();
+}
+
+function appendUserMessage(text, attachments = [], record = true, transcriptIdx = null) {
   el.welcomeScreen.classList.add("hidden");
+  let index = transcriptIdx;
   if (record) {
-    state.transcript.push({ role: "user", text });
-    updateExportVisibility();
+    index = state.transcript.length;
+    state.transcript.push({ role: "user", text, attachments });
+    updateStatsUI();
   }
   const row = document.createElement("div");
   row.className = "msg-row user";
   const bubble = document.createElement("div");
   bubble.className = "msg-bubble";
-  bubble.textContent = text;
-  row.appendChild(bubble);
+
+  if (attachments && attachments.length) {
+    const attBox = document.createElement("div");
+    attBox.className = "msg-attachments";
+    for (const att of attachments) {
+      if (att.kind === "image" && att.previewUrl) {
+        const img = document.createElement("img");
+        img.className = "msg-att-img";
+        img.src = att.previewUrl;
+        img.alt = att.name;
+        attBox.appendChild(img);
+      } else {
+        const tag = document.createElement("span");
+        tag.className = "msg-att-file";
+        tag.textContent = `📄 ${att.name}`;
+        attBox.appendChild(tag);
+      }
+    }
+    bubble.appendChild(attBox);
+  }
+
+  if (text) {
+    const span = document.createElement("div");
+    span.textContent = text;
+    bubble.appendChild(span);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "msg-actions";
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.className = "msg-copy-btn";
+  editBtn.textContent = "✎ Tahrirlash";
+  editBtn.addEventListener("click", () => {
+    if (state.isBusy) return;
+    el.promptInput.value = text;
+    el.promptInput.dispatchEvent(new Event("input"));
+    el.promptInput.focus();
+    state.editTruncateTo = index;
+  });
+  actions.appendChild(editBtn);
+
+  row.append(bubble, actions);
   el.messages.appendChild(row);
   scrollToBottom();
+  return index;
 }
 
-function createAssistantMessageSlot(existingItem = null) {
+function createAssistantMessageSlot(existingItem = null, userIndexForRegen = null) {
   el.welcomeScreen.classList.add("hidden");
   const row = document.createElement("div");
   row.className = "msg-row assistant";
@@ -407,11 +729,43 @@ function createAssistantMessageSlot(existingItem = null) {
     }
     const rendered = renderMarkdownSafe(existingItem.text || "");
     if (rendered) contentBox.appendChild(rendered);
-    attachMessageCopyButton(bubble, existingItem.text || "");
+    buildAssistantFooter(bubble, existingItem.text || "", {}, userIndexForRegen);
   }
 
   scrollToBottom();
   return { row, bubble, traceList, contentBox };
+}
+
+function rerenderFromTranscript() {
+  el.messages.innerHTML = "";
+  if (!state.transcript.length) {
+    el.welcomeScreen.classList.remove("hidden");
+    updateStatsUI();
+    return;
+  }
+  el.welcomeScreen.classList.add("hidden");
+  let lastUserIdx = null;
+  state.transcript.forEach((item, idx) => {
+    if (item.role === "user") {
+      lastUserIdx = idx;
+      appendUserMessage(item.text || "", item.attachments || [], false, idx);
+    } else {
+      createAssistantMessageSlot(item, lastUserIdx);
+    }
+  });
+  updateStatsUI();
+}
+
+async function regenerateFromIndex(userIdx) {
+  if (state.isBusy) return;
+  const userItem = state.transcript[userIdx];
+  if (!userItem || userItem.role !== "user") return;
+  state.transcript = state.transcript.slice(0, userIdx);
+  rerenderFromTranscript();
+  await sendMessage(userItem.text, {
+    truncateTo: userIdx,
+    attachmentsOverride: userItem.attachments || [],
+  });
 }
 
 function exportTranscriptMarkdown() {
@@ -471,15 +825,21 @@ async function refreshConfig() {
   el.modelLabel.textContent = cfg.model;
 }
 
-async function refreshSessions() {
-  const data = await fetchJson("/api/sessions");
-  const sessions = data.sessions || [];
+function renderSessionList(filterText = "") {
+  const query = filterText.trim().toLowerCase();
+  const filtered = query
+    ? state.sessionsCache.filter((s) => (s.title || "").toLowerCase().includes(query))
+    : state.sessionsCache;
+
   el.sessionList.innerHTML = "";
-  if (!sessions.length) {
-    el.sessionList.innerHTML = '<div class="empty-hint">Hozircha suhbatlar yo\'q</div>';
+  el.sessionSearchInput.classList.toggle("hidden", state.sessionsCache.length === 0);
+
+  if (!filtered.length) {
+    el.sessionList.innerHTML = `<div class="empty-hint">${query ? "Hech nima topilmadi" : "Hozircha suhbatlar yo'q"}</div>`;
     return;
   }
-  for (const s of sessions) {
+
+  for (const s of filtered) {
     const btn = document.createElement("div");
     btn.className = "session-item" + (s.id === state.sessionId ? " active" : "");
 
@@ -508,27 +868,24 @@ async function refreshSessions() {
   }
 }
 
+async function refreshSessions() {
+  const data = await fetchJson("/api/sessions");
+  state.sessionsCache = data.sessions || [];
+  renderSessionList(el.sessionSearchInput.value);
+}
+
 async function loadSession(sessionId) {
   const data = await fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}`);
   state.sessionId = data.id;
-  state.transcript = [];
+  state.totalTokens = 0;
+  state.editTruncateTo = null;
+  state.transcript = (data.history || []).map((item) => ({
+    role: item.role,
+    text: item.text || "",
+    tool_steps: item.tool_steps || [],
+  }));
   el.chatTitle.textContent = data.title || "Suhbat";
-  el.messages.innerHTML = "";
-
-  if (!data.history || !data.history.length) {
-    el.welcomeScreen.classList.remove("hidden");
-  } else {
-    el.welcomeScreen.classList.add("hidden");
-    for (const item of data.history) {
-      state.transcript.push({ role: item.role, text: item.text || "" });
-      if (item.role === "user") {
-        appendUserMessage(item.text, false);
-      } else {
-        createAssistantMessageSlot(item);
-      }
-    }
-  }
-  updateExportVisibility();
+  rerenderFromTranscript();
   closeMobileMenu();
   await refreshSessions();
 }
@@ -536,25 +893,48 @@ async function loadSession(sessionId) {
 function startNewChat() {
   state.sessionId = null;
   state.transcript = [];
+  state.totalTokens = 0;
+  state.editTruncateTo = null;
+  state.pendingAttachments = [];
+  renderAttachmentTray();
   el.chatTitle.textContent = "Yangi suhbat";
-  el.messages.innerHTML = "";
-  el.welcomeScreen.classList.remove("hidden");
-  updateExportVisibility();
+  rerenderFromTranscript();
   closeMobileMenu();
   refreshSessions().catch(() => {});
 }
 
-async function sendMessage(prompt) {
-  const clean = prompt.trim();
-  if (!clean || state.isBusy) return;
+function setStreamingUI(streaming) {
+  state.isBusy = streaming;
+  el.sendBtn.classList.toggle("hidden", streaming);
+  el.stopBtn.classList.toggle("hidden", !streaming);
+}
 
-  state.isBusy = true;
-  el.sendBtn.disabled = true;
+async function sendMessage(prompt, opts = {}) {
+  const clean = String(prompt || "").trim();
+  const attachmentsToSend =
+    opts.attachmentsOverride !== undefined
+      ? opts.attachmentsOverride
+      : [...state.pendingAttachments];
+
+  if ((!clean && attachmentsToSend.length === 0) || state.isBusy) return;
+
+  let truncateTo = opts.truncateTo ?? state.editTruncateTo;
+  state.editTruncateTo = null;
+  if (truncateTo !== null && truncateTo !== undefined) {
+    state.transcript = state.transcript.slice(0, truncateTo);
+    rerenderFromTranscript();
+  }
+
+  setStreamingUI(true);
   el.promptInput.value = "";
   el.promptInput.style.height = "auto";
+  if (opts.attachmentsOverride === undefined) {
+    state.pendingAttachments = [];
+    renderAttachmentTray();
+  }
 
-  appendUserMessage(clean, true);
-  const slot = createAssistantMessageSlot();
+  const userIndex = appendUserMessage(clean, attachmentsToSend, true);
+  const slot = createAssistantMessageSlot(null, userIndex);
 
   const thinkingDiv = document.createElement("div");
   thinkingDiv.className = "thinking-line";
@@ -562,14 +942,25 @@ async function sendMessage(prompt) {
   slot.contentBox.appendChild(thinkingDiv);
 
   const activeToolCards = new Map();
+  const controller = new AbortController();
+  state.abortController = controller;
+
+  const payloadAttachments = attachmentsToSend.map((att) =>
+    att.kind === "image"
+      ? { kind: "image", name: att.name, mime_type: att.mime_type, data: att.data }
+      : { kind: "text", name: att.name, text: att.text }
+  );
 
   try {
     const res = await fetch("/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
       body: JSON.stringify({
         message: clean,
         session_id: state.sessionId,
+        truncate_to: truncateTo,
+        attachments: payloadAttachments,
         preferences: {
           tone: state.prefs.tone,
           language: state.prefs.language,
@@ -630,11 +1021,19 @@ async function sendMessage(prompt) {
         } else if (eventType === "done") {
           thinkingDiv.remove();
           const replyText = payload.reply || "";
-          state.transcript.push({ role: "assistant", text: replyText });
-          updateExportVisibility();
+          const totalTokens = payload.usage?.total_tokens || 0;
+          state.totalTokens += totalTokens;
+          state.transcript.push({ role: "assistant", text: replyText, tool_steps: payload.tool_steps || [] });
+          updateStatsUI();
+
           const rendered = renderMarkdownSafe(replyText);
           if (rendered) slot.contentBox.appendChild(rendered);
-          attachMessageCopyButton(slot.bubble, replyText);
+          buildAssistantFooter(
+            slot.bubble,
+            replyText,
+            { elapsedMs: payload.elapsed_ms, usage: payload.usage },
+            userIndex
+          );
           playDoneChime();
           scrollToBottom();
         } else if (eventType === "error") {
@@ -649,13 +1048,123 @@ async function sendMessage(prompt) {
     }
   } catch (err) {
     thinkingDiv.remove();
-    slot.bubble.classList.add("error-bubble");
-    slot.contentBox.textContent = `Xatolik: ${err.message}`;
+    if (err.name === "AbortError") {
+      slot.contentBox.textContent = "Javob berish to'xtatildi.";
+    } else {
+      slot.bubble.classList.add("error-bubble");
+      slot.contentBox.textContent = `Xatolik: ${err.message}`;
+    }
   } finally {
-    state.isBusy = false;
-    el.sendBtn.disabled = false;
+    state.abortController = null;
+    setStreamingUI(false);
     refreshSessions().catch(() => {});
   }
+}
+
+/* Command Palette (Ctrl+K) */
+function openCommandPalette() {
+  el.commandPalette.classList.remove("hidden");
+  el.paletteSearchInput.value = "";
+  renderPaletteItems("");
+  el.paletteSearchInput.focus();
+}
+
+function closeCommandPalette() {
+  el.commandPalette.classList.add("hidden");
+}
+
+function renderPaletteItems(filter) {
+  const q = filter.trim().toLowerCase();
+  const commands = [
+    { label: "+ Yangi suhbat boshlash", sub: "Buyruq", run: startNewChat },
+    { label: "⚙ Sozlamalarni ochish", sub: "Buyruq", run: () => openSettingsModal("appearance") },
+    { label: "🔗 Sayt havolasini nusxalash", sub: "Ulashish", run: copyShareLink },
+    { label: "⬇ Suhbatni yuklab olish (.md)", sub: "Eksport", run: exportTranscriptMarkdown },
+    ...THEMES.map((t) => ({
+      label: `🎨 Stil: ${t.name}`,
+      sub: "Dizayn",
+      run: () => {
+        state.prefs.theme = t.id;
+        savePrefs(state.prefs);
+        applyPrefs();
+      },
+    })),
+    ...state.sessionsCache.map((s) => ({
+      label: `💬 ${s.title}`,
+      sub: "Suhbat",
+      run: () => loadSession(s.id),
+    })),
+  ].filter((item) => !q || item.label.toLowerCase().includes(q) || item.sub.toLowerCase().includes(q));
+
+  el.paletteList.innerHTML = "";
+  if (!commands.length) {
+    el.paletteList.innerHTML = '<div class="empty-hint">Mos natija topilmadi</div>';
+    return;
+  }
+  commands.slice(0, 14).forEach((cmd, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "palette-item" + (idx === 0 ? " active" : "");
+    const left = document.createElement("span");
+    left.textContent = cmd.label;
+    const right = document.createElement("span");
+    right.className = "palette-sub";
+    right.textContent = cmd.sub;
+    btn.append(left, right);
+    btn.addEventListener("click", () => {
+      closeCommandPalette();
+      cmd.run();
+    });
+    el.paletteList.appendChild(btn);
+  });
+}
+
+async function copyShareLink() {
+  try {
+    await navigator.clipboard.writeText(window.location.origin);
+    el.shareLinkBtn.textContent = "✓ Havola nusxalandi";
+    setTimeout(() => (el.shareLinkBtn.textContent = "🔗 Havolani nusxalash"), 1600);
+  } catch {
+    alert(window.location.origin);
+  }
+}
+
+/* Voice Recognition */
+function setupVoiceInput() {
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRec) return;
+  el.micBtn.classList.remove("hidden");
+
+  el.micBtn.addEventListener("click", () => {
+    if (state.isRecording && state.recognition) {
+      state.recognition.stop();
+      return;
+    }
+    const rec = new SpeechRec();
+    state.recognition = rec;
+    rec.lang =
+      state.prefs.language === "en" ? "en-US" : state.prefs.language === "ru" ? "ru-RU" : "uz-UZ";
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+
+    rec.onstart = () => {
+      state.isRecording = true;
+      el.micBtn.classList.add("recording");
+    };
+    rec.onresult = (event) => {
+      const spoken = event.results?.[0]?.[0]?.transcript || "";
+      if (spoken) {
+        el.promptInput.value = (el.promptInput.value + " " + spoken).trim();
+        el.promptInput.dispatchEvent(new Event("input"));
+      }
+    };
+    rec.onend = () => {
+      state.isRecording = false;
+      el.micBtn.classList.remove("recording");
+    };
+    rec.onerror = rec.onend;
+    rec.start();
+  });
 }
 
 function toggleProviderFields() {
@@ -713,12 +1222,15 @@ function openSettingsModal(initialTab = "appearance") {
   toggleProviderFields();
   switchSettingsTab(safeTab);
   applyPrefs();
+  updateStatsUI();
   el.settingsModal.classList.remove("hidden");
 }
 
 function closeSettingsModal() {
   el.settingsModal.classList.add("hidden");
 }
+
+setupVoiceInput();
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchSettingsTab(btn.getAttribute("data-tab")));
@@ -732,6 +1244,74 @@ el.stylePopoverBtn.addEventListener("click", (e) => {
 document.addEventListener("click", (e) => {
   if (!el.stylePopover.classList.contains("hidden") && !el.stylePopover.contains(e.target)) {
     el.stylePopover.classList.add("hidden");
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    if (el.commandPalette.classList.contains("hidden")) {
+      openCommandPalette();
+    } else {
+      closeCommandPalette();
+    }
+  } else if (e.key === "Escape") {
+    closeCommandPalette();
+    closeSettingsModal();
+  }
+});
+
+el.cmdPaletteBtn.addEventListener("click", openCommandPalette);
+el.commandPalette.addEventListener("click", (e) => {
+  if (e.target === el.commandPalette) closeCommandPalette();
+});
+el.paletteSearchInput.addEventListener("input", () => renderPaletteItems(el.paletteSearchInput.value));
+el.paletteSearchInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    const first = el.paletteList.querySelector(".palette-item");
+    if (first) first.click();
+  }
+});
+
+el.sessionSearchInput.addEventListener("input", () => renderSessionList(el.sessionSearchInput.value));
+el.shareLinkBtn.addEventListener("click", copyShareLink);
+
+el.attachBtn.addEventListener("click", () => el.fileInput.click());
+el.fileInput.addEventListener("change", () => {
+  if (el.fileInput.files?.length) addFiles(el.fileInput.files);
+  el.fileInput.value = "";
+});
+
+el.promptInput.addEventListener("paste", (e) => {
+  const items = e.clipboardData?.items;
+  if (!items) return;
+  const files = [];
+  for (const item of items) {
+    if (item.kind === "file") {
+      const f = item.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (files.length) addFiles(files);
+});
+
+el.composerShell.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  el.composerShell.classList.add("drag-over");
+});
+el.composerShell.addEventListener("dragleave", () => {
+  el.composerShell.classList.remove("drag-over");
+});
+el.composerShell.addEventListener("drop", (e) => {
+  e.preventDefault();
+  el.composerShell.classList.remove("drag-over");
+  if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
+});
+
+el.stopBtn.addEventListener("click", () => {
+  if (state.abortController) {
+    state.abortController.abort();
   }
 });
 
@@ -908,8 +1488,9 @@ el.logoutBtn.addEventListener("click", async () => {
   await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
   state.sessionId = null;
   state.transcript = [];
+  state.totalTokens = 0;
   el.messages.innerHTML = "";
-  updateExportVisibility();
+  updateStatsUI();
   showLoginScreen(false);
 });
 

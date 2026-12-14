@@ -182,3 +182,19 @@ class SQLiteSessionStore:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             return cur.rowcount > 0
+
+    def truncate_history(self, session_id: str, keep_count: int) -> None:
+        """Trim messages in a session to the first keep_count entries (for edit/regenerate)."""
+        safe_keep = max(0, keep_count)
+        now = _utc_now_iso()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM messages WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+            if len(rows) <= safe_keep:
+                return
+            drop_ids = [r["id"] for r in rows[safe_keep:]]
+            placeholders = ",".join("?" for _ in drop_ids)
+            conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", drop_ids)
+            conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))

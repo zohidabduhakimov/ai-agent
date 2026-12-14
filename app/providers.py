@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import base64
+from dataclasses import dataclass, field
 import json
 from typing import Any, Protocol
 import urllib.error
@@ -9,6 +10,60 @@ import urllib.request
 
 from app.config import AppSettings
 from app.tools import ToolSpec
+
+MAX_ATTACHMENTS = 3
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_TEXT_FILE_CHARS = 80_000
+ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+
+
+def normalize_attachments(raw: Any) -> list[dict[str, Any]]:
+    """Validate and normalize user-uploaded image/text attachments."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("attachments must be a list.")
+    if len(raw) > MAX_ATTACHMENTS:
+        raise ValueError(f"Maksimal {MAX_ATTACHMENTS} ta fayl biriktirish mumkin.")
+
+    normalized: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Each attachment must be an object.")
+        kind = str(item.get("kind", "")).strip().lower()
+        name = str(item.get("name", "fayl")).strip()[:120] or "fayl"
+
+        if kind == "image":
+            mime_type = str(item.get("mime_type", "")).strip().lower()
+            data = str(item.get("data", "")).strip()
+            if mime_type not in ALLOWED_IMAGE_MIMES:
+                raise ValueError(f"Qo'llab-quvvatlanmaydigan rasm formati: {mime_type}")
+            if not data:
+                raise ValueError("Rasm ma'lumoti bo'sh.")
+            try:
+                decoded = base64.b64decode(data, validate=True)
+            except Exception as exc:
+                raise ValueError("Rasm base64 formati noto'g'ri.") from exc
+            if len(decoded) > MAX_IMAGE_BYTES:
+                raise ValueError("Rasm hajmi 5 MB dan oshmasligi kerak.")
+            normalized.append({
+                "kind": "image",
+                "name": name,
+                "mime_type": mime_type,
+                "data": data,
+            })
+        elif kind == "text":
+            content = str(item.get("text", ""))
+            if len(content) > MAX_TEXT_FILE_CHARS:
+                content = content[:MAX_TEXT_FILE_CHARS] + "\n... [qisqartirildi]"
+            normalized.append({
+                "kind": "text",
+                "name": name,
+                "text": content,
+            })
+        else:
+            raise ValueError(f"Qo'llab-quvvatlanmaydigan biriktirma turi: {kind}")
+    return normalized
 
 
 class ProviderError(Exception):
@@ -39,12 +94,18 @@ class ProviderTurn:
     text: str
     tool_calls: list[ToolCallRequest]
     raw_message: dict[str, Any]
+    usage: dict[str, int] = field(default_factory=dict)
 
 
 class LLMProvider(Protocol):
     """Protocol implemented by LLM backend adapters."""
 
-    def build_messages(self, history: list[dict[str, Any]], user_prompt: str) -> list[dict[str, Any]]:
+    def build_messages(
+        self,
+        history: list[dict[str, Any]],
+        user_prompt: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         ...
 
     def generate(
@@ -131,7 +192,12 @@ class GeminiProvider:
         self.model = model.strip()
         self.temperature = temperature
 
-    def build_messages(self, history: list[dict[str, Any]], user_prompt: str) -> list[dict[str, Any]]:
+    def build_messages(
+        self,
+        history: list[dict[str, Any]],
+        user_prompt: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         contents: list[dict[str, Any]] = []
         for item in history:
             role = "model" if item["role"] == "assistant" else "user"
@@ -142,7 +208,27 @@ class GeminiProvider:
             )
             if text:
                 contents.append({"role": role, "parts": [{"text": text}]})
-        contents.append({"role": "user", "parts": [{"text": user_prompt}]})
+
+        user_parts: list[dict[str, Any]] = []
+        text_sections: list[str] = []
+        if user_prompt:
+            text_sections.append(user_prompt)
+        for att in attachments or []:
+            if att["kind"] == "text":
+                text_sections.append(f"[Biriktirilgan fayl: {att['name']}]\n```\n{att['text']}\n```")
+            elif att["kind"] == "image":
+                user_parts.append({
+                    "inlineData": {
+                        "mimeType": att["mime_type"],
+                        "data": att["data"],
+                    }
+                })
+        if text_sections:
+            user_parts.insert(0, {"text": "\n\n".join(text_sections)})
+        elif user_parts:
+            user_parts.insert(0, {"text": "Ushbu rasmni tahlil qilib tushuntirib ber."})
+
+        contents.append({"role": "user", "parts": user_parts})
         return contents
 
     def _to_gemini_tools(self, tools: list[ToolSpec]) -> list[dict[str, Any]]:
@@ -203,10 +289,18 @@ class GeminiProvider:
                     )
                 )
 
+        usage_raw = data.get("usageMetadata") or {}
+        usage = {
+            "prompt_tokens": int(usage_raw.get("promptTokenCount", 0) or 0),
+            "completion_tokens": int(usage_raw.get("candidatesTokenCount", 0) or 0),
+            "total_tokens": int(usage_raw.get("totalTokenCount", 0) or 0),
+        }
+
         return ProviderTurn(
             text="\n".join(chunk for chunk in text_chunks if chunk).strip(),
             tool_calls=tool_calls,
             raw_message=content,
+            usage=usage,
         )
 
     def build_tool_result_message(
@@ -233,7 +327,12 @@ class OpenAICompatibleProvider:
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
 
-    def build_messages(self, history: list[dict[str, Any]], user_prompt: str) -> list[dict[str, Any]]:
+    def build_messages(
+        self,
+        history: list[dict[str, Any]],
+        user_prompt: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
         for item in history:
             role = "assistant" if item["role"] == "assistant" else "user"
@@ -244,7 +343,28 @@ class OpenAICompatibleProvider:
             )
             if text:
                 messages.append({"role": role, "content": text})
-        messages.append({"role": "user", "content": user_prompt})
+
+        text_sections: list[str] = []
+        if user_prompt:
+            text_sections.append(user_prompt)
+        image_parts: list[dict[str, Any]] = []
+        for att in attachments or []:
+            if att["kind"] == "text":
+                text_sections.append(f"[Biriktirilgan fayl: {att['name']}]\n```\n{att['text']}\n```")
+            elif att["kind"] == "image":
+                image_parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{att['mime_type']};base64,{att['data']}"},
+                })
+
+        if image_parts:
+            prompt_text = "\n\n".join(text_sections) if text_sections else "Ushbu rasmni tahlil qilib tushuntirib ber."
+            messages.append({
+                "role": "user",
+                "content": [{"type": "text", "text": prompt_text}, *image_parts],
+            })
+        else:
+            messages.append({"role": "user", "content": "\n\n".join(text_sections)})
         return messages
 
     def generate(
@@ -306,10 +426,18 @@ class OpenAICompatibleProvider:
                 )
             )
 
+        usage_raw = data.get("usage") or {}
+        usage = {
+            "prompt_tokens": int(usage_raw.get("prompt_tokens", 0) or 0),
+            "completion_tokens": int(usage_raw.get("completion_tokens", 0) or 0),
+            "total_tokens": int(usage_raw.get("total_tokens", 0) or 0),
+        }
+
         return ProviderTurn(
             text=text,
             tool_calls=tool_calls,
             raw_message=message,
+            usage=usage,
         )
 
     def build_tool_result_message(

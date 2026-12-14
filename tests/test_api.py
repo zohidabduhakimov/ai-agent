@@ -55,6 +55,14 @@ class ApiIntegrationTestCase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("AI Agent", html)
 
+        m_status, manifest = self._request("GET", "/static/manifest.webmanifest")
+        self.assertEqual(m_status, 200)
+        self.assertIn("Abduhakimov Zohidjon", manifest)
+
+        icon_status, icon_svg = self._request("GET", "/static/icon.svg")
+        self.assertEqual(icon_status, 200)
+        self.assertIn("<svg", icon_svg)
+
         bad_status, _ = self._request("GET", "/static/../app/config.py")
         self.assertEqual(bad_status, 404)
 
@@ -71,7 +79,26 @@ class ApiIntegrationTestCase(unittest.TestCase):
         self.assertEqual(status, 200)
         payload = json.loads(raw)
         self.assertEqual(payload["reply"], "12 ning kvadrati 144 ga teng.")
+        self.assertIn("elapsed_ms", payload)
+        self.assertIn("usage", payload)
         sid = payload["session_id"]
+
+        bad_att_status, _ = self._request(
+            "POST",
+            "/api/chat",
+            {"message": "hi", "attachments": [{"kind": "image", "mime_type": "image/svg+xml", "data": "abc"}]},
+        )
+        self.assertEqual(bad_att_status, 400)
+
+        # Truncate and regenerate
+        regen_status, _ = self._request(
+            "POST",
+            "/api/chat",
+            {"message": "qayta", "session_id": sid, "truncate_to": 0},
+        )
+        self.assertEqual(regen_status, 200)
+        _, sess_raw = self._request("GET", f"/api/sessions/{sid}")
+        self.assertEqual(len(json.loads(sess_raw)["history"]), 2)
 
         list_status, list_raw = self._request("GET", "/api/sessions")
         self.assertEqual(list_status, 200)

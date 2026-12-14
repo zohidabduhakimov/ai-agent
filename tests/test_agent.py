@@ -5,7 +5,13 @@ from unittest.mock import patch
 
 from app.agent import AgentEngine, build_system_prompt
 from app.config import AppSettings
-from app.providers import GeminiProvider, OpenAICompatibleProvider, ProviderTurn, ToolCallRequest
+from app.providers import (
+    GeminiProvider,
+    OpenAICompatibleProvider,
+    ProviderTurn,
+    ToolCallRequest,
+    normalize_attachments,
+)
 
 
 class FakeToolProvider:
@@ -174,6 +180,26 @@ class AgentEngineTestCase(unittest.TestCase):
             provider.generate([{"role": "user", "parts": [{"text": "hi"}]}], system_prompt="sys", tools=[])
         sent_payload = mock_post.call_args[0][1]
         self.assertEqual(sent_payload["generationConfig"]["temperature"], 0.3)
+
+    def test_attachments_validation_and_multimodal_payload(self) -> None:
+        # 1x1 transparent PNG in base64
+        tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        cleaned = normalize_attachments([
+            {"kind": "image", "name": "test.png", "mime_type": "image/png", "data": tiny_png_b64},
+            {"kind": "text", "name": "notes.py", "text": "print(1)"},
+        ])
+        self.assertEqual(len(cleaned), 2)
+
+        provider = GeminiProvider(api_key="test-key", model="gemini-3.5-flash-lite")
+        contents = provider.build_messages([], "Tahlil qil", attachments=cleaned)
+        parts = contents[-1]["parts"]
+        self.assertIn("notes.py", parts[0]["text"])
+        self.assertEqual(parts[1]["inlineData"]["mimeType"], "image/png")
+
+        with self.assertRaises(ValueError):
+            normalize_attachments([{"kind": "image", "mime_type": "image/svg+xml", "data": "abc"}])
+        with self.assertRaises(ValueError):
+            normalize_attachments([{"kind": "image", "mime_type": "image/png", "data": "not-base64!"}])
 
 
 if __name__ == "__main__":

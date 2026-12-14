@@ -24,11 +24,12 @@ from app.storage import SQLiteSessionStore
 from app.tools import list_sandbox_files
 
 STATIC_DIR = BASE_DIR / "static"
-MAX_BODY_BYTES = 1_048_576  # 1 MiB
+MAX_BODY_BYTES = 16_777_216  # 16 MiB (supports image attachments)
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("application/manifest+json", ".webmanifest")
 
 
 class AppContainer:
@@ -402,7 +403,12 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                 message = body.get("message", "")
                 session_id = body.get("session_id")
                 preferences = body.get("preferences")
-                if not isinstance(message, str) or not message.strip():
+                attachments = body.get("attachments")
+                truncate_to = body.get("truncate_to")
+                if not isinstance(message, str):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Message must be a string."})
+                    return
+                if not message.strip() and not attachments:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Message cannot be empty."})
                     return
                 if session_id is not None and not isinstance(session_id, str):
@@ -411,10 +417,19 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                 if preferences is not None and not isinstance(preferences, dict):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "preferences must be an object."})
                     return
+                if truncate_to is not None and (isinstance(truncate_to, bool) or not isinstance(truncate_to, int)):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncate_to must be an integer."})
+                    return
 
                 engine = container.get_engine()
                 try:
-                    result = engine.run_turn(message, session_id=session_id, preferences=preferences)
+                    result = engine.run_turn(
+                        message,
+                        session_id=session_id,
+                        preferences=preferences,
+                        attachments=attachments,
+                        truncate_to=truncate_to,
+                    )
                     self._send_json(HTTPStatus.OK, result)
                 except ProviderConfigError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "config_error"})
@@ -428,7 +443,12 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                 message = body.get("message", "")
                 session_id = body.get("session_id")
                 preferences = body.get("preferences")
-                if not isinstance(message, str) or not message.strip():
+                attachments = body.get("attachments")
+                truncate_to = body.get("truncate_to")
+                if not isinstance(message, str):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Message must be a string."})
+                    return
+                if not message.strip() and not attachments:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Message cannot be empty."})
                     return
                 if session_id is not None and not isinstance(session_id, str):
@@ -436,6 +456,9 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                     return
                 if preferences is not None and not isinstance(preferences, dict):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "preferences must be an object."})
+                    return
+                if truncate_to is not None and (isinstance(truncate_to, bool) or not isinstance(truncate_to, int)):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncate_to must be an integer."})
                     return
 
                 self.send_response(HTTPStatus.OK)
@@ -458,6 +481,8 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                         message,
                         session_id=session_id,
                         preferences=preferences,
+                        attachments=attachments,
+                        truncate_to=truncate_to,
                         on_event=send_event,
                     )
                 except ProviderConfigError as exc:

@@ -37,6 +37,20 @@ class SQLiteSessionStoreTestCase(unittest.TestCase):
             self.assertTrue(store2.delete(session.id))
             self.assertIsNone(store2.get(session.id))
 
+    def test_truncate_history_for_edit_and_regenerate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "agent.db"
+            store = SQLiteSessionStore(db_path)
+            s = store.get_or_create()
+            store.append_turn(s.id, user_text="u1", assistant_text="a1", tool_steps=[], title="u1")
+            store.append_turn(s.id, user_text="u2", assistant_text="a2", tool_steps=[])
+
+            store.truncate_history(s.id, 2)
+            loaded = store.get(s.id)
+            assert loaded is not None
+            self.assertEqual(len(loaded.history), 2)
+            self.assertEqual([m["text"] for m in loaded.history], ["u1", "a1"])
+
 
 if __name__ == "__main__":
     unittest.main()
