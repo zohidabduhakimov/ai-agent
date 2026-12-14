@@ -8,19 +8,63 @@ from app.providers import LLMProvider, ToolCallRequest, build_provider
 from app.storage import AgentSession, SQLiteSessionStore
 from app.tools import ToolRegistry
 
-DEFAULT_SYSTEM_PROMPT = """Sen foydalanuvchiga yordam beradigan aqlli, aniq va ishonchli AI agentsan.
-Foydalanuvchi qaysi tilda yozsa (masalan, o'zbek, rus yoki ingliz tilida), o'sha tilda ravon va tushunarli javob ber.
+TONE_INSTRUCTIONS: dict[str, str] = {
+    "balanced": "Tabiiy, aniq va muvozanatli uslubda javob ber.",
+    "concise": "Imkon qadar qisqa, lo'nda va to'g'ridan-to'g'ri javob ber.",
+    "detailed": "Har bir fikrni misollar bilan batafsil, tushunarli qilib tushuntirib ber.",
+    "developer": "Senior dasturchi sifatida texnik aniqlik, toza kod va amaliy yechimlar bilan javob ber.",
+}
 
-Senda quyidagi vositalar (tools) mavjud:
-- `calculate`: Matematik ifodalar va formulalarni aniq hisoblash uchun.
-- `run_python`: Murakkab hisob-kitoblar, ma'lumotlarni tahlil qilish, algoritmlar, skriptlar yozib tekshirish va sandbox fayllar yaratish uchun Python kodini ishga tushirish.
-- `get_current_datetime`: Joriy sana va vaqtni bilish uchun.
-- `list_sandbox_files`, `read_sandbox_file`, `write_sandbox_file`: Sandbox ishchi papkasidagi fayllar bilan ishlash uchun.
+LANGUAGE_INSTRUCTIONS: dict[str, str] = {
+    "auto": "Foydalanuvchi qaysi tilda yozsa (masalan, o'zbek, rus yoki ingliz tilida), o'sha tilda javob ber.",
+    "uz": "Asosan sof, ravon o'zbek tilida javob ber.",
+    "en": "Respond clearly in English.",
+    "ru": "Отвечай грамотно на русском языке.",
+}
 
-Qoidalar:
-1. Hisob-kitob, algoritm, ma'lumot tahlili yoki kod natijasi talab qilinsa, taxmin qilma — `calculate` yoki `run_python` vositasidan foydalanib aniq tekshir.
-2. Agar `run_python` xatolik qaytarsa, xatoni tahlil qilib kodni tuzat va qayta ishga tushir.
-3. Yakuniy javobda bajarilgan hisob-kitob yoki kod natijasini aniq, lo'nda va foydalanuvchiga qulay shaklda tushuntir."""
+
+def build_system_prompt(
+    settings: AppSettings,
+    *,
+    tone: str = "balanced",
+    language: str = "auto",
+) -> str:
+    """Build the agent system prompt enforcing owner identity and safe chat preferences."""
+    owner = settings.agent_owner.strip() or "Abduhakimov Zohidjon"
+
+    if settings.public_chat_mode:
+        tools_text = (
+            "- `calculate`: Matematik ifodalar va formulalarni aniq hisoblash uchun.\n"
+            "- `get_current_datetime`: Joriy sana va vaqtni bilish uchun."
+        )
+    else:
+        tools_text = (
+            "- `calculate`: Matematik ifodalar va formulalarni aniq hisoblash uchun.\n"
+            "- `run_python`: Murakkab hisob-kitoblar, ma'lumotlarni tahlil qilish, algoritmlar va sandbox fayllar yaratish uchun Python kodini ishga tushirish.\n"
+            "- `get_current_datetime`: Joriy sana va vaqtni bilish uchun.\n"
+            "- `list_sandbox_files`, `read_sandbox_file`, `write_sandbox_file`: Sandbox ishchi papkasidagi fayllar bilan ishlash uchun."
+        )
+
+    tone_rule = TONE_INSTRUCTIONS.get(tone, TONE_INSTRUCTIONS["balanced"])
+    lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["auto"])
+
+    parts = [
+        f"Sen {owner} ning shaxsiy Pro AI agentisan (muallifing va egang — {owner}).",
+        f"Agar kimdir 'Sen kimni AI agentisan?', 'Seni kim yaratdi?', 'Egang kim?' yoki shunga o'xshash savol bersa, aniq qilib: \"Men {owner} ning AI agentiman!\" deb javob ber.",
+        lang_rule,
+        tone_rule,
+        f"Senda quyidagi vositalar (tools) mavjud:\n{tools_text}",
+        (
+            "Qoidalar:\n"
+            "1. Aniq hisob-kitob yoki sana/vaqt kerak bo'lsa, taxmin qilma — mavjud vositalardan foydalanib tekshir.\n"
+            "2. Agar kod ishga tushirish vositasi xato qaytarsa, xatoni tuzatib qayta urinib ko'r.\n"
+            "3. Yakuniy javobni tushunarli, tartibli va foydalanuvchiga qulay shaklda ber."
+        ),
+    ]
+    if settings.custom_instructions.strip():
+        parts.append(f"Qo'shimcha ko'rsatmalar:\n{settings.custom_instructions.strip()}")
+
+    return "\n\n".join(parts)
 
 
 class SessionStoreProtocol(Protocol):
@@ -64,7 +108,7 @@ class AgentEngine:
         provider: LLMProvider | None = None,
         registry: ToolRegistry | None = None,
         sessions: SessionStoreProtocol | None = None,
-        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        system_prompt: str | None = None,
     ) -> None:
         self.settings = settings
         self.provider = provider or build_provider(settings)
@@ -74,13 +118,22 @@ class AgentEngine:
             public_safe_only=settings.public_chat_mode,
         )
         self.sessions: SessionStoreProtocol = sessions or SQLiteSessionStore(settings.db_path)
-        self.system_prompt = system_prompt
+        self._custom_system_prompt = system_prompt
+
+    def resolve_system_prompt(self, preferences: dict[str, Any] | None = None) -> str:
+        if self._custom_system_prompt is not None:
+            return self._custom_system_prompt
+        prefs = preferences if isinstance(preferences, dict) else {}
+        tone = str(prefs.get("tone", "balanced"))
+        language = str(prefs.get("language", "auto"))
+        return build_system_prompt(self.settings, tone=tone, language=language)
 
     def run_turn(
         self,
         user_prompt: str,
         *,
         session_id: str | None = None,
+        preferences: dict[str, Any] | None = None,
         on_event: EventCallback | None = None,
     ) -> dict[str, Any]:
         """Run a full user turn, executing any requested tools up to max_tool_steps."""
@@ -97,6 +150,7 @@ class AgentEngine:
         emit = on_event or (lambda _evt: None)
         emit({"type": "session", "session_id": session.id, "title": session.title})
 
+        active_system_prompt = self.resolve_system_prompt(preferences)
         provider_messages = self.provider.build_messages(session.history, prompt)
         tool_steps: list[dict[str, Any]] = []
         final_text = ""
@@ -105,7 +159,7 @@ class AgentEngine:
             emit({"type": "thinking", "step": step_num})
             turn = self.provider.generate(
                 provider_messages,
-                system_prompt=self.system_prompt,
+                system_prompt=active_system_prompt,
                 tools=self.registry.specs,
             )
 

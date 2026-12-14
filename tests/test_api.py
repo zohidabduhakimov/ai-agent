@@ -63,6 +63,8 @@ class ApiIntegrationTestCase(unittest.TestCase):
         self.assertNotIn("secret-test-key", cfg_raw)
         cfg = json.loads(cfg_raw)
         self.assertTrue(cfg["has_gemini_key"])
+        self.assertEqual(cfg["agent_owner"], "Abduhakimov Zohidjon")
+        self.assertEqual(cfg["temperature"], 0.7)
 
     def test_chat_and_session_lifecycle(self) -> None:
         status, raw = self._request("POST", "/api/chat", {"message": "12 * 12 nechchi?"})
@@ -101,6 +103,9 @@ class ApiIntegrationTestCase(unittest.TestCase):
                     "provider": "openai_compatible",
                     "model": "llama3.1",
                     "openai_base_url": "http://localhost:11434/v1",
+                    "agent_owner": "Abduhakimov Zohidjon",
+                    "temperature": 0.4,
+                    "custom_instructions": "Qisqa yoz",
                 },
             )
             self.assertEqual(status, 200)
@@ -108,9 +113,14 @@ class ApiIntegrationTestCase(unittest.TestCase):
             self.assertEqual(cfg["provider"], "openai_compatible")
             self.assertEqual(cfg["model"], "llama3.1")
             self.assertEqual(cfg["openai_base_url"], "http://localhost:11434/v1")
+            self.assertEqual(cfg["temperature"], 0.4)
+            self.assertEqual(cfg["custom_instructions"], "Qisqa yoz")
 
             bad_status, _ = self._request("POST", "/api/config", {"provider": "invalid"})
             self.assertEqual(bad_status, 400)
+
+            bad_temp, _ = self._request("POST", "/api/config", {"temperature": 9.9})
+            self.assertEqual(bad_temp, 400)
 
             self._request("POST", "/api/config", {"provider": "gemini", "model": "gemini-3.5-flash-lite"})
             stream_status, raw_sse = self._request("POST", "/api/chat/stream", {"message": "salom"})

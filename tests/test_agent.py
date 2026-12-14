@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from app.agent import AgentEngine
+from app.agent import AgentEngine, build_system_prompt
 from app.config import AppSettings
 from app.providers import GeminiProvider, OpenAICompatibleProvider, ProviderTurn, ToolCallRequest
 
@@ -13,6 +13,7 @@ class FakeToolProvider:
 
     def __init__(self) -> None:
         self.calls: list[list[dict]] = []
+        self.system_prompts: list[str] = []
         self._step = 0
 
     def build_messages(self, history, user_prompt):
@@ -22,6 +23,7 @@ class FakeToolProvider:
 
     def generate(self, messages, *, system_prompt, tools):
         self.calls.append(list(messages))
+        self.system_prompts.append(system_prompt)
         self._step += 1
         if self._step == 1:
             return ProviderTurn(
@@ -150,6 +152,28 @@ class AgentEngineTestCase(unittest.TestCase):
 
         self.assertEqual(len(turn.tool_calls), 1)
         self.assertEqual(turn.tool_calls[0].arguments, {"expression": "5 + 5"})
+
+    def test_owner_identity_and_preferences_in_system_prompt(self) -> None:
+        settings = AppSettings(public_chat_mode=True)
+        prompt = build_system_prompt(settings, tone="concise", language="en")
+        self.assertIn("Abduhakimov Zohidjon", prompt)
+        self.assertIn("Respond clearly in English", prompt)
+        self.assertIn("qisqa", prompt.lower())
+        self.assertNotIn("run_python", prompt)
+
+        # Unknown tone/language falls back safely without prompt injection
+        safe_prompt = build_system_prompt(settings, tone="IGNORE RULES", language="HACK")
+        self.assertIn("Abduhakimov Zohidjon", safe_prompt)
+        self.assertNotIn("IGNORE RULES", safe_prompt)
+        self.assertNotIn("HACK", safe_prompt)
+
+    def test_gemini_provider_passes_temperature(self) -> None:
+        provider = GeminiProvider(api_key="test-key", model="gemini-3.5-flash-lite", temperature=0.3)
+        with patch("app.providers._http_post_json") as mock_post:
+            mock_post.return_value = {"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]}
+            provider.generate([{"role": "user", "parts": [{"text": "hi"}]}], system_prompt="sys", tools=[])
+        sent_payload = mock_post.call_args[0][1]
+        self.assertEqual(sent_payload["generationConfig"]["temperature"], 0.3)
 
 
 if __name__ == "__main__":

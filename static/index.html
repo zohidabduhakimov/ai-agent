@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AI Agent</title>
+  <title>Abduhakimov Zohidjon — AI Agent</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
-<body>
+<body data-theme="nebula" data-size="md" data-width="md">
   <div class="ambient-bg" aria-hidden="true"></div>
 
   <div class="login-overlay hidden" id="loginOverlay">
@@ -63,6 +63,7 @@
       </div>
 
       <div class="sidebar-footer">
+        <div class="owner-footnote" id="ownerFootnote">Abduhakimov Zohidjon AI Agenti</div>
         <button class="btn-secondary full-width" id="openSettingsBtn" type="button">
           ⚙ Sozlamalar
         </button>
@@ -79,9 +80,18 @@
           <h1 class="chat-title" id="chatTitle">Yangi suhbat</h1>
         </div>
         <div class="topbar-right">
-          <button class="icon-btn theme-btn" id="themeToggleBtn" type="button" title="Mavzuni almashtirish" aria-label="Mavzu">
-            ☀
+          <button class="icon-btn hidden" id="exportChatBtn" type="button" title="Suhbatni yuklab olish (.md)" aria-label="Eksport">
+            ⬇
           </button>
+          <div class="style-picker-wrap">
+            <button class="icon-btn style-btn" id="stylePopoverBtn" type="button" title="Stillar (6 ta tema)" aria-label="Stillar">
+              🎨
+            </button>
+            <div class="style-popover glass hidden" id="stylePopover">
+              <div class="popover-title">Dizayn stillari</div>
+              <div class="popover-grid" id="quickThemeGrid"></div>
+            </div>
+          </div>
           <button class="model-pill hidden" id="modelPill" type="button" title="Model va sozlamalar">
             <span id="modelLabel">gemini-3.5-flash-lite</span>
           </button>
@@ -99,7 +109,7 @@
         <div class="welcome-screen" id="welcomeScreen">
           <div class="welcome-orb" aria-hidden="true">✦</div>
           <h2>Salom! Qanday yordam bera olaman?</h2>
-          <p>Savolingizni yozing — darhol javob beraman.</p>
+          <p id="welcomeOwnerLine">Abduhakimov Zohidjon AI Agenti</p>
         </div>
 
         <div class="messages" id="messages"></div>
@@ -129,70 +139,178 @@
         <h2>Sozlamalar</h2>
         <button class="icon-btn" id="closeSettingsBtn" type="button">✕</button>
       </div>
-      <form id="settingsForm" class="modal-body">
-        <label class="field">
-          <span>AI Provayder</span>
-          <select id="providerSelect">
-            <option value="gemini">Google Gemini API</option>
-            <option value="openai_compatible">OpenAI / Lokal Ollama</option>
-          </select>
-        </label>
 
-        <label class="field">
-          <span>Model nomi</span>
-          <input type="text" id="modelInput" placeholder="gemini-3.5-flash-lite" required />
-          <div class="chip-row" id="modelChips"></div>
-        </label>
+      <div class="settings-tabs" id="settingsTabs">
+        <button type="button" class="tab-btn active" data-tab="appearance">🎨 Stillar va ko'rinish</button>
+        <button type="button" class="tab-btn" data-tab="chat">💬 Suhbat</button>
+        <button type="button" class="tab-btn" data-tab="system" id="systemTabBtn">⚙ Tizim va API</button>
+      </div>
 
-        <div id="geminiFields">
-          <label class="field">
-            <span>Gemini API Key</span>
-            <input
-              type="password"
-              id="geminiKeyInput"
-              placeholder="AIza..."
-              autocomplete="off"
-            />
-            <small class="help-text">
-              Kalit olish:
-              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
-                Google AI Studio
-              </a>
-            </small>
-          </label>
-        </div>
+      <div class="modal-body-scroll">
+        <div class="tab-panel" id="tabAppearance">
+          <div class="field">
+            <span>Dizayn stili (6 ta Pro tema)</span>
+            <div class="theme-grid" id="modalThemeGrid"></div>
+          </div>
 
-        <div id="openaiFields" class="hidden">
-          <label class="field">
-            <span>Base URL</span>
-            <input
-              type="url"
-              id="openaiBaseUrlInput"
-              placeholder="https://api.openai.com/v1"
-            />
-            <div class="chip-row">
-              <button type="button" class="chip" id="presetOpenAIBtn">OpenAI</button>
-              <button type="button" class="chip" id="presetOllamaBtn">Lokal Ollama (11434)</button>
+          <div class="field-row">
+            <label class="field">
+              <span>Shrift o'lchami</span>
+              <select id="fontSizeSelect">
+                <option value="sm">Kichik (14px)</option>
+                <option value="md">Standart (15px)</option>
+                <option value="lg">Katta (17px)</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Chat kengligi</span>
+              <select id="chatWidthSelect">
+                <option value="sm">Ixcham</option>
+                <option value="md">Standart</option>
+                <option value="lg">Keng</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="toggle-row">
+            <div>
+              <strong>Enter bilan yuborish</strong>
+              <small>O'chirilsa: Ctrl+Enter yuboradi, Enter yangi qator ochadi</small>
             </div>
+            <input type="checkbox" id="enterToSendToggle" checked />
           </label>
+
+          <label class="toggle-row">
+            <div>
+              <strong>Javob kelganda ovozli signal</strong>
+              <small>Yakuniy javob tayyor bo'lganda mayin tovush chiqaradi</small>
+            </div>
+            <input type="checkbox" id="soundToggle" />
+          </label>
+        </div>
+
+        <div class="tab-panel hidden" id="tabChat">
           <label class="field">
-            <span>OpenAI API Key</span>
-            <input
-              type="password"
-              id="openaiKeyInput"
-              placeholder="sk-..."
-              autocomplete="off"
-            />
+            <span>Javob berish uslubi (Ohang)</span>
+            <select id="toneSelect">
+              <option value="balanced">Muvozanatli (Standart)</option>
+              <option value="concise">Qisqa va lo'nda</option>
+              <option value="detailed">Batafsil tushuntiruvchi</option>
+              <option value="developer">Dasturchi (Pro texnik)</option>
+            </select>
           </label>
+
+          <label class="field">
+            <span>Javob tili</span>
+            <select id="languageSelect">
+              <option value="auto">Avtomatik (suhbat tilida)</option>
+              <option value="uz">O'zbekcha</option>
+              <option value="en">English</option>
+              <option value="ru">Русский</option>
+            </select>
+          </label>
+
+          <div class="action-card">
+            <div>
+              <strong>Suhbatni saqlash</strong>
+              <small>Joriy yozishmani Markdown (.md) fayl sifatida yuklab oling</small>
+            </div>
+            <button type="button" class="btn-secondary btn-sm" id="modalExportBtn">⬇ Yuklab olish</button>
+          </div>
+
+          <div class="action-card">
+            <div>
+              <strong>Yangi sahifa</strong>
+              <small>Hozirgi suhbatni tozalab yangi suhbat boshlash</small>
+            </div>
+            <button type="button" class="btn-secondary btn-sm" id="modalClearBtn">Tozalash</button>
+          </div>
         </div>
 
-        <div class="form-error hidden" id="settingsError"></div>
+        <form id="settingsForm" class="tab-panel hidden" data-panel="system">
+          <label class="field">
+            <span>Agent egasi (Identifikatsiya)</span>
+            <input type="text" id="agentOwnerInput" placeholder="Abduhakimov Zohidjon" required />
+          </label>
 
-        <div class="modal-actions">
-          <button type="button" class="btn-secondary" id="cancelSettingsBtn">Bekor qilish</button>
-          <button type="submit" class="btn-primary">Saqlash</button>
-        </div>
-      </form>
+          <label class="field">
+            <span>AI Provayder</span>
+            <select id="providerSelect">
+              <option value="gemini">Google Gemini API</option>
+              <option value="openai_compatible">OpenAI / Lokal Ollama</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Model nomi</span>
+            <input type="text" id="modelInput" placeholder="gemini-3.5-flash-lite" required />
+            <div class="chip-row" id="modelChips"></div>
+          </label>
+
+          <label class="field">
+            <div class="range-head">
+              <span>Ijodkorlik (Temperature)</span>
+              <span class="range-val" id="temperatureValue">0.7</span>
+            </div>
+            <input type="range" id="temperatureInput" min="0" max="1.5" step="0.1" value="0.7" />
+          </label>
+
+          <div id="geminiFields">
+            <label class="field">
+              <span>Gemini API Key</span>
+              <input
+                type="password"
+                id="geminiKeyInput"
+                placeholder="AIza..."
+                autocomplete="off"
+              />
+              <small class="help-text">
+                Kalit olish:
+                <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
+                  Google AI Studio
+                </a>
+              </small>
+            </label>
+          </div>
+
+          <div id="openaiFields" class="hidden">
+            <label class="field">
+              <span>Base URL</span>
+              <input
+                type="url"
+                id="openaiBaseUrlInput"
+                placeholder="https://api.openai.com/v1"
+              />
+              <div class="chip-row">
+                <button type="button" class="chip" id="presetOpenAIBtn">OpenAI</button>
+                <button type="button" class="chip" id="presetOllamaBtn">Lokal Ollama (11434)</button>
+              </div>
+            </label>
+            <label class="field">
+              <span>OpenAI API Key</span>
+              <input
+                type="password"
+                id="openaiKeyInput"
+                placeholder="sk-..."
+                autocomplete="off"
+              />
+            </label>
+          </div>
+
+          <label class="field">
+            <span>Qo'shimcha tizim ko'rsatmasi (ixtiyoriy)</span>
+            <input type="text" id="customInstructionsInput" placeholder="Masalan: Har doim misollar keltir..." />
+          </label>
+
+          <div class="form-error hidden" id="settingsError"></div>
+
+          <div class="modal-actions">
+            <button type="button" class="btn-secondary" id="cancelSettingsBtn">Yopish</button>
+            <button type="submit" class="btn-primary">Saqlash</button>
+          </div>
+        </form>
+      </div>
     </div>
   </div>
 

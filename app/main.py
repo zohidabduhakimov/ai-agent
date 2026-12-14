@@ -386,6 +386,9 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                         gemini_api_key=body.get("gemini_api_key"),
                         openai_api_key=body.get("openai_api_key"),
                         openai_base_url=body.get("openai_base_url"),
+                        agent_owner=body.get("agent_owner"),
+                        temperature=body.get("temperature"),
+                        custom_instructions=body.get("custom_instructions"),
                     )
                     updated.sandbox_dir = container.settings.sandbox_dir
                     updated.data_dir = container.settings.data_dir
@@ -398,16 +401,20 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
             if path == "/api/chat":
                 message = body.get("message", "")
                 session_id = body.get("session_id")
+                preferences = body.get("preferences")
                 if not isinstance(message, str) or not message.strip():
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Message cannot be empty."})
                     return
                 if session_id is not None and not isinstance(session_id, str):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "session_id must be a string."})
                     return
+                if preferences is not None and not isinstance(preferences, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "preferences must be an object."})
+                    return
 
                 engine = container.get_engine()
                 try:
-                    result = engine.run_turn(message, session_id=session_id)
+                    result = engine.run_turn(message, session_id=session_id, preferences=preferences)
                     self._send_json(HTTPStatus.OK, result)
                 except ProviderConfigError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "config_error"})
@@ -420,11 +427,15 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
             if path == "/api/chat/stream":
                 message = body.get("message", "")
                 session_id = body.get("session_id")
+                preferences = body.get("preferences")
                 if not isinstance(message, str) or not message.strip():
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Message cannot be empty."})
                     return
                 if session_id is not None and not isinstance(session_id, str):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "session_id must be a string."})
+                    return
+                if preferences is not None and not isinstance(preferences, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "preferences must be an object."})
                     return
 
                 self.send_response(HTTPStatus.OK)
@@ -443,7 +454,12 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
 
                 engine = container.get_engine()
                 try:
-                    engine.run_turn(message, session_id=session_id, on_event=send_event)
+                    engine.run_turn(
+                        message,
+                        session_id=session_id,
+                        preferences=preferences,
+                        on_event=send_event,
+                    )
                 except ProviderConfigError as exc:
                     send_event({"type": "error", "code": "config_error", "error": str(exc)})
                 except ProviderAPIError as exc:

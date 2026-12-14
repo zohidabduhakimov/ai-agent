@@ -32,6 +32,9 @@ class AppSettings:
     auth_password: str = ""
     auth_secret: str = ""
     public_chat_mode: bool = False
+    agent_owner: str = "Abduhakimov Zohidjon"
+    temperature: float = 0.7
+    custom_instructions: str = ""
     max_tool_steps: int = 8
     python_timeout_seconds: int = 15
     sandbox_dir: Path = DEFAULT_SANDBOX_DIR
@@ -89,6 +92,12 @@ def load_settings() -> AppSettings:
     sandbox_override = os.getenv("SANDBOX_DIR", "").strip()
     data_override = os.getenv("DATA_DIR", "").strip()
 
+    temp_raw = os.getenv("AI_TEMPERATURE", "0.7").strip()
+    try:
+        temperature = max(0.0, min(1.5, float(temp_raw)))
+    except ValueError:
+        temperature = 0.7
+
     return AppSettings(
         provider=os.getenv("AI_PROVIDER", "gemini").strip() or "gemini",
         model=os.getenv("AI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
@@ -107,6 +116,9 @@ def load_settings() -> AppSettings:
         auth_password=os.getenv("AUTH_PASSWORD", "").strip(),
         auth_secret=os.getenv("AUTH_SECRET", "").strip(),
         public_chat_mode=os.getenv("PUBLIC_CHAT_MODE", "").strip().lower() in {"1", "true", "yes"},
+        agent_owner=os.getenv("AGENT_OWNER", "Abduhakimov Zohidjon").strip() or "Abduhakimov Zohidjon",
+        temperature=temperature,
+        custom_instructions=os.getenv("CUSTOM_INSTRUCTIONS", "").strip(),
         sandbox_dir=Path(sandbox_override) if sandbox_override else DEFAULT_SANDBOX_DIR,
         data_dir=Path(data_override) if data_override else DEFAULT_DATA_DIR,
     )
@@ -146,6 +158,9 @@ def update_env_settings(
     gemini_api_key: str | None = None,
     openai_api_key: str | None = None,
     openai_base_url: str | None = None,
+    agent_owner: str | None = None,
+    temperature: float | int | str | None = None,
+    custom_instructions: str | None = None,
 ) -> AppSettings:
     """Persist updated configuration values to .env and current process env."""
     updates: dict[str, str] = {}
@@ -168,6 +183,22 @@ def update_env_settings(
         if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
             raise ValueError("Base URL must start with http:// or https://.")
         updates["OPENAI_BASE_URL"] = clean_url
+    if agent_owner is not None:
+        clean_owner = _sanitize_env_value(agent_owner)
+        if not clean_owner:
+            raise ValueError("Agent owner name cannot be empty.")
+        updates["AGENT_OWNER"] = clean_owner
+    if temperature is not None:
+        try:
+            temp_val = float(temperature)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Temperature must be a number between 0.0 and 1.5.") from exc
+        if temp_val < 0.0 or temp_val > 1.5:
+            raise ValueError("Temperature must be between 0.0 and 1.5.")
+        updates["AI_TEMPERATURE"] = f"{temp_val:.2f}".rstrip("0").rstrip(".") or "0"
+    if custom_instructions is not None:
+        clean_inst = _sanitize_env_value(custom_instructions)
+        updates["CUSTOM_INSTRUCTIONS"] = clean_inst
 
     if updates:
         _write_env_keys(ENV_PATH, updates)
@@ -187,6 +218,9 @@ def get_public_config(settings: AppSettings) -> dict:
         "has_openai_key": bool(settings.openai_api_key),
         "auth_enabled": settings.auth_enabled,
         "public_chat_mode": settings.public_chat_mode,
+        "agent_owner": settings.agent_owner,
+        "temperature": settings.temperature,
+        "custom_instructions": "" if (settings.public_chat_mode and not settings.auth_enabled) else settings.custom_instructions,
         "suggested_gemini_models": SUGGESTED_GEMINI_MODELS,
         "sandbox_dir": str(settings.sandbox_dir),
     }

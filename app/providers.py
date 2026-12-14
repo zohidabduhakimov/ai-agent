@@ -126,9 +126,10 @@ class GeminiProvider:
 
     BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
-    def __init__(self, api_key: str, model: str) -> None:
+    def __init__(self, api_key: str, model: str, *, temperature: float = 0.7) -> None:
         self.api_key = api_key.strip()
         self.model = model.strip()
+        self.temperature = temperature
 
     def build_messages(self, history: list[dict[str, Any]], user_prompt: str) -> list[dict[str, Any]]:
         contents: list[dict[str, Any]] = []
@@ -174,6 +175,7 @@ class GeminiProvider:
             "contents": messages,
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "tools": self._to_gemini_tools(tools),
+            "generationConfig": {"temperature": self.temperature},
         }
         data = _http_post_json(url, payload, headers={"x-goog-api-key": self.api_key})
 
@@ -225,10 +227,11 @@ class GeminiProvider:
 class OpenAICompatibleProvider:
     """OpenAI / Ollama / OpenRouter compatible chat completions adapter."""
 
-    def __init__(self, api_key: str, model: str, base_url: str) -> None:
+    def __init__(self, api_key: str, model: str, base_url: str, *, temperature: float = 0.7) -> None:
         self.api_key = api_key.strip()
         self.model = model.strip()
         self.base_url = base_url.rstrip("/")
+        self.temperature = temperature
 
     def build_messages(self, history: list[dict[str, Any]], user_prompt: str) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
@@ -274,6 +277,7 @@ class OpenAICompatibleProvider:
             "model": self.model,
             "messages": full_messages,
             "tools": openai_tools,
+            "temperature": self.temperature,
         }
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         data = _http_post_json(url, payload, headers=headers)
@@ -328,8 +332,10 @@ def build_provider(settings: AppSettings) -> LLMProvider:
             api_key=settings.openai_api_key,
             model=settings.model,
             base_url=settings.openai_base_url,
+            temperature=settings.temperature,
         )
     return GeminiProvider(
         api_key=settings.gemini_api_key,
         model=settings.model,
+        temperature=settings.temperature,
     )
