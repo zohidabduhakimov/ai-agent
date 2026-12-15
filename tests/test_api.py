@@ -257,7 +257,7 @@ class ApiAuthSecurityTestCase(unittest.TestCase):
                 with urllib.request.urlopen(f"{base_url}/api/tools", timeout=5) as resp:
                     tools_data = json.loads(resp.read().decode("utf-8"))
                 tool_names = {t["name"] for t in tools_data["tools"]}
-                self.assertEqual(tool_names, {"calculate", "get_current_datetime"})
+                self.assertEqual(tool_names, {"calculate", "get_current_datetime", "web_search"})
                 self.assertNotIn("run_python", tool_names)
 
                 with urllib.request.urlopen(f"{base_url}/api/sessions", timeout=5) as resp:
@@ -276,13 +276,15 @@ class ApiAuthSecurityTestCase(unittest.TestCase):
 
                 chat_req = urllib.request.Request(
                     f"{base_url}/api/chat",
-                    data=b'{"message":"12 * 12?"}',
+                    data=b'{"message":"12 * 12?", "canvas_context": {"language": "html", "content": "<h1>Hi</h1>"}}',
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
                 with urllib.request.urlopen(chat_req, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
-                    self.assertIn("144", resp.read().decode("utf-8"))
+                    chat_res = resp.read().decode("utf-8")
+                    self.assertIn("144", chat_res)
+                    self.assertIn('"sources"', chat_res)
             finally:
                 server.shutdown()
                 server.server_close()

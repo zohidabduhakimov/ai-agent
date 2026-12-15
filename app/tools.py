@@ -3,12 +3,17 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from html.parser import HTMLParser
+import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any, Callable
+import urllib.parse
+import urllib.request
 
 MAX_OUTPUT_CHARS = 8000
 MAX_FILE_READ_BYTES = 32_768
@@ -297,6 +302,130 @@ def write_sandbox_file(filename: str, content: str, *, sandbox_dir: Path) -> dic
         return {"ok": False, "error": str(exc)}
 
 
+class _DDGResultParser(HTMLParser):
+    """Lightweight parser for DuckDuckGo HTML search results."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.results: list[dict[str, str]] = []
+        self._in_title = False
+        self._in_snippet = False
+        self._current_href = ""
+        self._title_parts: list[str] = []
+        self._snippet_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        cls = attr_map.get("class") or ""
+        if tag == "a" and "result__a" in cls:
+            self._in_title = True
+            self._current_href = attr_map.get("href") or ""
+            self._title_parts = []
+        elif tag in {"a", "div", "span"} and "result__snippet" in cls:
+            self._in_snippet = True
+            self._snippet_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._title_parts.append(data)
+        elif self._in_snippet:
+            self._snippet_parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._in_title:
+            self._in_title = False
+            title = " ".join("".join(self._title_parts).split())
+            url = _unwrap_ddg_url(self._current_href)
+            if title and url:
+                self.results.append({"title": title, "url": url, "snippet": ""})
+        elif self._in_snippet and tag in {"a", "div", "span"}:
+            self._in_snippet = False
+            snippet = " ".join("".join(self._snippet_parts).split())
+            if self.results and snippet and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snippet
+
+
+def _unwrap_ddg_url(raw_href: str) -> str:
+    if not raw_href:
+        return ""
+    if raw_href.startswith("//"):
+        raw_href = "https:" + raw_href
+    parsed = urllib.parse.urlparse(raw_href)
+    if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
+        qs = urllib.parse.parse_qs(parsed.query)
+        target = (qs.get("uddg") or [""])[0]
+        if target.startswith(("http://", "https://")):
+            return target
+    if raw_href.startswith(("http://", "https://")):
+        return raw_href
+    return ""
+
+
+def _search_duckduckgo(query: str, max_results: int) -> list[dict[str, str]]:
+    url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept-Language": "uz,ru;q=0.9,en;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        html_text = resp.read().decode("utf-8", errors="replace")
+    parser = _DDGResultParser()
+    parser.feed(html_text)
+    return parser.results[:max_results]
+
+
+def _search_wikipedia(query: str, max_results: int) -> list[dict[str, str]]:
+    for lang in ("uz", "en"):
+        url = (
+            f"https://{lang}.wikipedia.org/w/api.php?"
+            f"action=query&list=search&srsearch={urllib.parse.quote(query)}"
+            f"&srlimit={max_results}&format=json&utf8=1"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "AI-Agent/1.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        items = (data.get("query") or {}).get("search") or []
+        if items:
+            results = []
+            for item in items[:max_results]:
+                title = str(item.get("title", "")).strip()
+                snippet = re.sub(r"<[^>]+>", "", str(item.get("snippet", ""))).strip()
+                page_url = f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+                results.append({"title": title, "url": page_url, "snippet": snippet})
+            return results
+    return []
+
+
+def web_search(query: str, max_results: int = 5) -> dict[str, Any]:
+    """Search the public web via DuckDuckGo HTML with Wikipedia fallback."""
+    clean_query = str(query or "").strip()
+    if not clean_query:
+        return {"ok": False, "error": "Search query cannot be empty."}
+    limit = max(1, min(8, int(max_results)))
+
+    errors: list[str] = []
+    try:
+        results = _search_duckduckgo(clean_query, limit)
+        if results:
+            return {"ok": True, "query": clean_query, "source": "duckduckgo", "results": results}
+    except Exception as exc:
+        errors.append(f"DuckDuckGo: {exc}")
+
+    try:
+        wiki_results = _search_wikipedia(clean_query, limit)
+        if wiki_results:
+            return {"ok": True, "query": clean_query, "source": "wikipedia", "results": wiki_results}
+    except Exception as exc:
+        errors.append(f"Wikipedia: {exc}")
+
+    if errors:
+        return {"ok": False, "query": clean_query, "error": "; ".join(errors), "results": []}
+    return {"ok": True, "query": clean_query, "source": "none", "results": []}
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     """Definition and handler for an agent tool."""
@@ -310,7 +439,7 @@ class ToolSpec:
 class ToolRegistry:
     """Registry holding all tools exposed to the LLM."""
 
-    SAFE_PUBLIC_TOOLS = {"calculate", "get_current_datetime"}
+    SAFE_PUBLIC_TOOLS = {"calculate", "get_current_datetime", "web_search"}
 
     def __init__(
         self,
@@ -375,6 +504,28 @@ class ToolRegistry:
                     "properties": {},
                 },
                 handler=lambda: get_current_datetime(),
+            ),
+            ToolSpec(
+                name="web_search",
+                description=(
+                    "Search the internet for up-to-date facts, news, documentation, or general knowledge. "
+                    "Returns titles, snippets, and source URLs."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search query string.",
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "description": "Maximum number of results to return (1-8, default 5).",
+                        },
+                    },
+                    "required": ["query"],
+                },
+                handler=lambda query, max_results=5: web_search(query, max_results=max_results),
             ),
             ToolSpec(
                 name="list_sandbox_files",

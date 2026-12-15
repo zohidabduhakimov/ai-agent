@@ -53,6 +53,16 @@ const state = {
   isRecording: false,
   totalTokens: 0,
   editTruncateTo: null,
+  activeMode: "default",
+  canvas: { open: false, language: "html", content: "", view: "code" },
+};
+
+const MODE_LABELS = {
+  search: "🔍 Internetdan qidirish",
+  image: "🖼 Rasm yaratish",
+  canvas: "📄 Canvas",
+  deep: "⚡ Chuqur tahlil",
+  code: "🧮 Hisob-kitob va Kod",
 };
 
 const el = {
@@ -96,14 +106,31 @@ const el = {
   messages: document.getElementById("messages"),
   chatScroll: document.getElementById("chatScroll"),
   composerShell: document.getElementById("composerShell"),
+  composerMetaBar: document.getElementById("composerMetaBar"),
+  activeModePill: document.getElementById("activeModePill"),
+  activeModeLabel: document.getElementById("activeModeLabel"),
+  clearModeBtn: document.getElementById("clearModeBtn"),
   attachmentTray: document.getElementById("attachmentTray"),
   fileInput: document.getElementById("fileInput"),
-  attachBtn: document.getElementById("attachBtn"),
+  plusMenuBtn: document.getElementById("plusMenuBtn"),
+  plusMenu: document.getElementById("plusMenu"),
+  moreToolsBtn: document.getElementById("moreToolsBtn"),
+  moreToolsSubmenu: document.getElementById("moreToolsSubmenu"),
   micBtn: document.getElementById("micBtn"),
   chatForm: document.getElementById("chatForm"),
   promptInput: document.getElementById("promptInput"),
   sendBtn: document.getElementById("sendBtn"),
   stopBtn: document.getElementById("stopBtn"),
+  canvasPanel: document.getElementById("canvasPanel"),
+  canvasLangLabel: document.getElementById("canvasLangLabel"),
+  canvasTabCode: document.getElementById("canvasTabCode"),
+  canvasTabPreview: document.getElementById("canvasTabPreview"),
+  canvasCopyBtn: document.getElementById("canvasCopyBtn"),
+  canvasDownloadBtn: document.getElementById("canvasDownloadBtn"),
+  canvasCloseBtn: document.getElementById("canvasCloseBtn"),
+  canvasEditor: document.getElementById("canvasEditor"),
+  canvasPreview: document.getElementById("canvasPreview"),
+  canvasMarkdownPreview: document.getElementById("canvasMarkdownPreview"),
   settingsModal: document.getElementById("settingsModal"),
   closeSettingsBtn: document.getElementById("closeSettingsBtn"),
   cancelSettingsBtn: document.getElementById("cancelSettingsBtn"),
@@ -375,9 +402,14 @@ function renderMarkdownSafe(rawText) {
         }
       }
     } else if (i % 3 === 1) {
-      const lang = segments[i] || "text";
+      const lang = (segments[i] || "text").toLowerCase();
       const codeText = segments[i + 1] || "";
       i += 1;
+
+      if (lang === "svg" && codeText.includes("<svg")) {
+        container.appendChild(createSvgVisualCard(codeText));
+        continue;
+      }
 
       const wrapper = document.createElement("div");
       wrapper.className = "code-block";
@@ -386,6 +418,16 @@ function renderMarkdownSafe(rawText) {
       header.className = "code-header";
       const langSpan = document.createElement("span");
       langSpan.textContent = lang;
+
+      const btnGroup = document.createElement("div");
+      btnGroup.className = "svg-bar-actions";
+
+      const canvasBtn = document.createElement("button");
+      canvasBtn.type = "button";
+      canvasBtn.className = "copy-btn";
+      canvasBtn.textContent = "◧ Canvas";
+      canvasBtn.addEventListener("click", () => openCanvasWith(lang, codeText, lang === "html"));
+
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.className = "copy-btn";
@@ -400,7 +442,8 @@ function renderMarkdownSafe(rawText) {
         }
       });
 
-      header.append(langSpan, copyBtn);
+      btnGroup.append(canvasBtn, copyBtn);
+      header.append(langSpan, btnGroup);
       const pre = document.createElement("pre");
       highlightCodeInto(pre, codeText);
       wrapper.append(header, pre);
@@ -408,6 +451,97 @@ function renderMarkdownSafe(rawText) {
     }
   }
   return container;
+}
+
+function createSvgVisualCard(svgText) {
+  const card = document.createElement("div");
+  card.className = "svg-render-card";
+
+  const stage = document.createElement("div");
+  stage.className = "svg-render-stage";
+  const img = document.createElement("img");
+  const svgDataUri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgText);
+  img.src = svgDataUri;
+  img.alt = "Yaratilgan vizual rasm";
+  stage.appendChild(img);
+
+  const bar = document.createElement("div");
+  bar.className = "svg-render-bar";
+  const label = document.createElement("span");
+  label.textContent = "🖼 Yaratilgan rasm (SVG)";
+
+  const actions = document.createElement("div");
+  actions.className = "svg-bar-actions";
+
+  const pngBtn = document.createElement("button");
+  pngBtn.type = "button";
+  pngBtn.className = "copy-btn";
+  pngBtn.textContent = "⬇ PNG";
+  pngBtn.addEventListener("click", () => {
+    const loader = new Image();
+    loader.onload = () => {
+      const c = document.createElement("canvas");
+      c.width = loader.naturalWidth || 800;
+      c.height = loader.naturalHeight || 500;
+      const ctx = c.getContext("2d");
+      ctx.drawImage(loader, 0, 0, c.width, c.height);
+      const a = document.createElement("a");
+      a.href = c.toDataURL("image/png");
+      a.download = "ai-agent-rasm.png";
+      a.click();
+    };
+    loader.src = svgDataUri;
+  });
+
+  const svgBtn = document.createElement("button");
+  svgBtn.type = "button";
+  svgBtn.className = "copy-btn";
+  svgBtn.textContent = "⬇ SVG";
+  svgBtn.addEventListener("click", () => downloadTextFile("ai-agent-rasm.svg", svgText, "image/svg+xml"));
+
+  const canvasBtn = document.createElement("button");
+  canvasBtn.type = "button";
+  canvasBtn.className = "copy-btn";
+  canvasBtn.textContent = "◧ Canvas";
+  canvasBtn.addEventListener("click", () => openCanvasWith("svg", svgText, true));
+
+  actions.append(pngBtn, svgBtn, canvasBtn);
+  bar.append(label, actions);
+  card.append(stage, bar);
+  return card;
+}
+
+function downloadTextFile(filename, content, mimeType = "text/plain;charset=utf-8") {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+function renderSourcesRow(bubble, sources) {
+  if (!Array.isArray(sources) || !sources.length) return;
+  const row = document.createElement("div");
+  row.className = "sources-row";
+  for (const item of sources.slice(0, 6)) {
+    const url = String(item.url || "");
+    if (!url.startsWith("http://") && !url.startsWith("https://")) continue;
+    const link = document.createElement("a");
+    link.className = "source-chip";
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = `🔗 ${item.title || url}`;
+    link.title = url;
+    row.appendChild(link);
+  }
+  if (row.children.length) {
+    bubble.appendChild(row);
+  }
 }
 
 function createToolCard(step) {
@@ -575,9 +709,81 @@ function closeMobileMenu() {
   el.sidebarBackdrop.classList.add("hidden");
 }
 
+function syncComposerMetaBar() {
+  const hasMode = state.activeMode && state.activeMode !== "default";
+  const hasAtt = state.pendingAttachments.length > 0;
+  el.composerMetaBar.classList.toggle("hidden", !hasMode && !hasAtt);
+  el.activeModePill.classList.toggle("hidden", !hasMode);
+  if (hasMode) {
+    el.activeModeLabel.textContent = MODE_LABELS[state.activeMode] || state.activeMode;
+  }
+}
+
+function setActiveMode(mode) {
+  state.activeMode = mode || "default";
+  document.querySelectorAll("#plusMenu .plus-item[data-mode]").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-mode") === state.activeMode);
+  });
+  syncComposerMetaBar();
+  if (state.activeMode === "canvas" && !state.canvas.open) {
+    openCanvasWith(state.canvas.language, state.canvas.content, false);
+  }
+}
+
+function openCanvasWith(language = "html", content = "", autoPreview = false) {
+  state.canvas.open = true;
+  state.canvas.language = (language || "text").toLowerCase();
+  state.canvas.content = content || "";
+  el.canvasPanel.classList.remove("hidden");
+  el.canvasLangLabel.textContent = state.canvas.language;
+  el.canvasEditor.value = state.canvas.content;
+  const canPreview = ["html", "htm", "svg", "markdown", "md"].includes(state.canvas.language);
+  el.canvasTabPreview.classList.toggle("hidden", !canPreview);
+  setCanvasView(autoPreview && canPreview ? "preview" : "code");
+}
+
+function setCanvasView(view) {
+  state.canvas.view = view;
+  const isPreview = view === "preview";
+  el.canvasTabCode.classList.toggle("active", !isPreview);
+  el.canvasTabPreview.classList.toggle("active", isPreview);
+  el.canvasEditor.classList.toggle("hidden", isPreview);
+
+  if (!isPreview) {
+    el.canvasPreview.classList.add("hidden");
+    el.canvasMarkdownPreview.classList.add("hidden");
+    return;
+  }
+
+  const lang = state.canvas.language;
+  const body = el.canvasEditor.value;
+  if (lang === "svg") {
+    el.canvasMarkdownPreview.classList.add("hidden");
+    el.canvasPreview.classList.remove("hidden");
+    el.canvasPreview.srcdoc = `<!DOCTYPE html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#0b1020;">${body}</body></html>`;
+  } else if (lang === "html" || lang === "htm") {
+    el.canvasMarkdownPreview.classList.add("hidden");
+    el.canvasPreview.classList.remove("hidden");
+    el.canvasPreview.srcdoc = body;
+  } else {
+    el.canvasPreview.classList.add("hidden");
+    el.canvasMarkdownPreview.classList.remove("hidden");
+    el.canvasMarkdownPreview.innerHTML = "";
+    const rendered = renderMarkdownSafe(body);
+    if (rendered) el.canvasMarkdownPreview.appendChild(rendered);
+  }
+}
+
+function extractFirstCodeBlock(rawText) {
+  const match = String(rawText || "").replace(/\r\n/g, "\n").match(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/);
+  if (!match) return null;
+  return { language: (match[1] || "text").toLowerCase(), content: match[2] || "" };
+}
+
 function renderAttachmentTray() {
   el.attachmentTray.innerHTML = "";
   el.attachmentTray.classList.toggle("hidden", state.pendingAttachments.length === 0);
+  syncComposerMetaBar();
   state.pendingAttachments.forEach((att, idx) => {
     const chip = document.createElement("div");
     chip.className = "att-chip";
@@ -729,6 +935,7 @@ function createAssistantMessageSlot(existingItem = null, userIndexForRegen = nul
     }
     const rendered = renderMarkdownSafe(existingItem.text || "");
     if (rendered) contentBox.appendChild(rendered);
+    renderSourcesRow(bubble, existingItem.sources);
     buildAssistantFooter(bubble, existingItem.text || "", {}, userIndexForRegen);
   }
 
@@ -961,9 +1168,13 @@ async function sendMessage(prompt, opts = {}) {
         session_id: state.sessionId,
         truncate_to: truncateTo,
         attachments: payloadAttachments,
+        canvas_context: state.canvas.open && el.canvasEditor.value.trim()
+          ? { language: state.canvas.language, content: el.canvasEditor.value }
+          : null,
         preferences: {
           tone: state.prefs.tone,
           language: state.prefs.language,
+          mode: state.activeMode,
         },
       }),
     });
@@ -1023,17 +1234,33 @@ async function sendMessage(prompt, opts = {}) {
           const replyText = payload.reply || "";
           const totalTokens = payload.usage?.total_tokens || 0;
           state.totalTokens += totalTokens;
-          state.transcript.push({ role: "assistant", text: replyText, tool_steps: payload.tool_steps || [] });
+          state.transcript.push({
+            role: "assistant",
+            text: replyText,
+            tool_steps: payload.tool_steps || [],
+            sources: payload.sources || [],
+          });
           updateStatsUI();
 
           const rendered = renderMarkdownSafe(replyText);
           if (rendered) slot.contentBox.appendChild(rendered);
+          renderSourcesRow(slot.bubble, payload.sources);
           buildAssistantFooter(
             slot.bubble,
             replyText,
             { elapsedMs: payload.elapsed_ms, usage: payload.usage },
             userIndex
           );
+          if (state.activeMode === "canvas" || state.canvas.open) {
+            const extracted = extractFirstCodeBlock(replyText);
+            if (extracted) {
+              openCanvasWith(
+                extracted.language,
+                extracted.content,
+                ["html", "htm", "svg"].includes(extracted.language)
+              );
+            }
+          }
           playDoneChime();
           scrollToBottom();
         } else if (eventType === "error") {
@@ -1241,10 +1468,92 @@ el.stylePopoverBtn.addEventListener("click", (e) => {
   el.stylePopover.classList.toggle("hidden");
 });
 
+function closePlusMenu() {
+  el.plusMenu.classList.add("hidden");
+  el.moreToolsSubmenu.classList.add("hidden");
+  el.plusMenuBtn.classList.remove("open");
+}
+
+el.plusMenuBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const willOpen = el.plusMenu.classList.contains("hidden");
+  if (willOpen) {
+    el.plusMenu.classList.remove("hidden");
+    el.plusMenuBtn.classList.add("open");
+  } else {
+    closePlusMenu();
+  }
+});
+
+el.moreToolsBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  el.moreToolsSubmenu.classList.toggle("hidden");
+});
+
+document.querySelectorAll("#plusMenu .plus-item[data-mode]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const mode = btn.getAttribute("data-mode");
+    setActiveMode(state.activeMode === mode ? "default" : mode);
+    closePlusMenu();
+    el.promptInput.focus();
+  });
+});
+
+document.querySelectorAll("#plusMenu .plus-item[data-action]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const action = btn.getAttribute("data-action");
+    closePlusMenu();
+    if (action === "upload") {
+      el.fileInput.click();
+    } else if (action === "open-canvas") {
+      openCanvasWith(state.canvas.language, state.canvas.content, false);
+    } else if (action === "voice") {
+      if (!el.micBtn.classList.contains("hidden")) {
+        el.micBtn.click();
+      } else {
+        alert("Bu brauzerda ovozli yozish qo'llab-quvvatlanmaydi.");
+      }
+    }
+  });
+});
+
+el.clearModeBtn.addEventListener("click", () => setActiveMode("default"));
+
 document.addEventListener("click", (e) => {
   if (!el.stylePopover.classList.contains("hidden") && !el.stylePopover.contains(e.target)) {
     el.stylePopover.classList.add("hidden");
   }
+  if (
+    !el.plusMenu.classList.contains("hidden") &&
+    !el.plusMenu.contains(e.target) &&
+    !el.plusMenuBtn.contains(e.target)
+  ) {
+    closePlusMenu();
+  }
+});
+
+el.canvasTabCode.addEventListener("click", () => setCanvasView("code"));
+el.canvasTabPreview.addEventListener("click", () => setCanvasView("preview"));
+el.canvasEditor.addEventListener("input", () => {
+  state.canvas.content = el.canvasEditor.value;
+});
+el.canvasCopyBtn.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(el.canvasEditor.value);
+    el.canvasCopyBtn.textContent = "✓";
+    setTimeout(() => (el.canvasCopyBtn.textContent = "❐"), 1300);
+  } catch {
+    // Ignore clipboard failure
+  }
+});
+el.canvasDownloadBtn.addEventListener("click", () => {
+  const extMap = { html: "html", htm: "html", python: "py", py: "py", javascript: "js", js: "js", svg: "svg", markdown: "md", md: "md", css: "css", json: "json" };
+  const ext = extMap[state.canvas.language] || "txt";
+  downloadTextFile(`ai-agent-canvas.${ext}`, el.canvasEditor.value);
+});
+el.canvasCloseBtn.addEventListener("click", () => {
+  state.canvas.open = false;
+  el.canvasPanel.classList.add("hidden");
 });
 
 document.addEventListener("keydown", (e) => {
@@ -1277,7 +1586,6 @@ el.paletteSearchInput.addEventListener("keydown", (e) => {
 el.sessionSearchInput.addEventListener("input", () => renderSessionList(el.sessionSearchInput.value));
 el.shareLinkBtn.addEventListener("click", copyShareLink);
 
-el.attachBtn.addEventListener("click", () => el.fileInput.click());
 el.fileInput.addEventListener("change", () => {
   if (el.fileInput.files?.length) addFiles(el.fileInput.files);
   el.fileInput.value = "";

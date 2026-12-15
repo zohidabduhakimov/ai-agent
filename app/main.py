@@ -404,6 +404,7 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                 session_id = body.get("session_id")
                 preferences = body.get("preferences")
                 attachments = body.get("attachments")
+                canvas_context = body.get("canvas_context")
                 truncate_to = body.get("truncate_to")
                 if not isinstance(message, str):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Message must be a string."})
@@ -417,6 +418,9 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                 if preferences is not None and not isinstance(preferences, dict):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "preferences must be an object."})
                     return
+                if canvas_context is not None and not isinstance(canvas_context, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "canvas_context must be an object."})
+                    return
                 if truncate_to is not None and (isinstance(truncate_to, bool) or not isinstance(truncate_to, int)):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncate_to must be an integer."})
                     return
@@ -428,6 +432,7 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                         session_id=session_id,
                         preferences=preferences,
                         attachments=attachments,
+                        canvas_context=canvas_context,
                         truncate_to=truncate_to,
                     )
                     self._send_json(HTTPStatus.OK, result)
@@ -444,6 +449,7 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                 session_id = body.get("session_id")
                 preferences = body.get("preferences")
                 attachments = body.get("attachments")
+                canvas_context = body.get("canvas_context")
                 truncate_to = body.get("truncate_to")
                 if not isinstance(message, str):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Message must be a string."})
@@ -456,6 +462,9 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                     return
                 if preferences is not None and not isinstance(preferences, dict):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "preferences must be an object."})
+                    return
+                if canvas_context is not None and not isinstance(canvas_context, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "canvas_context must be an object."})
                     return
                 if truncate_to is not None and (isinstance(truncate_to, bool) or not isinstance(truncate_to, int)):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncate_to must be an integer."})
@@ -482,6 +491,7 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                         session_id=session_id,
                         preferences=preferences,
                         attachments=attachments,
+                        canvas_context=canvas_context,
                         truncate_to=truncate_to,
                         on_event=send_event,
                     )

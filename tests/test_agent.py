@@ -201,6 +201,25 @@ class AgentEngineTestCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize_attachments([{"kind": "image", "mime_type": "image/png", "data": "not-base64!"}])
 
+    def test_modes_and_canvas_context_in_run_turn(self) -> None:
+        settings = AppSettings(public_chat_mode=True)
+        self.assertIn("web_search", build_system_prompt(settings, mode="search"))
+        self.assertIn("svg", build_system_prompt(settings, mode="image").lower())
+        self.assertIn("canvas", build_system_prompt(settings, mode="canvas").lower())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            s = AppSettings(sandbox_dir=Path(tmp), data_dir=Path(tmp))
+            provider = FakeToolProvider()
+            engine = AgentEngine(s, provider=provider)
+            res = engine.run_turn(
+                "Tugma rangini o'zgartir",
+                canvas_context={"language": "html", "content": "<button>Salom</button>"},
+                preferences={"mode": "canvas"},
+            )
+            self.assertIn("sources", res)
+            sent_prompt = provider.calls[0][-1]["text"]
+            self.assertIn("<button>Salom</button>", sent_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,11 +6,14 @@ from unittest.mock import patch
 
 from app.tools import (
     ToolRegistry,
+    _DDGResultParser,
+    _unwrap_ddg_url,
     calculate,
     get_current_datetime,
     list_sandbox_files,
     read_sandbox_file,
     run_python,
+    web_search,
     write_sandbox_file,
 )
 
@@ -94,6 +97,31 @@ class ToolsTestCase(unittest.TestCase):
             self.assertEqual(res["result"], 45)
             unknown = reg.execute("nonexistent", {})
             self.assertFalse(unknown["ok"])
+
+    def test_web_search_parsing_and_wikipedia_fallback(self) -> None:
+        self.assertEqual(
+            _unwrap_ddg_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa"),
+            "https://example.com/a",
+        )
+        self.assertEqual(_unwrap_ddg_url("javascript:alert(1)"), "")
+
+        parser = _DDGResultParser()
+        parser.feed(
+            '<a class="result__a" href="https://example.com/doc">Doc Title</a>'
+            '<a class="result__snippet">Sample snippet text</a>'
+        )
+        self.assertEqual(len(parser.results), 1)
+        self.assertEqual(parser.results[0]["title"], "Doc Title")
+        self.assertEqual(parser.results[0]["snippet"], "Sample snippet text")
+
+        with patch("app.tools._search_duckduckgo", side_effect=RuntimeError("offline")), patch(
+            "app.tools._search_wikipedia",
+            return_value=[{"title": "Toshkent", "url": "https://uz.wikipedia.org/wiki/Toshkent", "snippet": "Poytaxt"}],
+        ):
+            res = web_search("Toshkent")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["source"], "wikipedia")
+            self.assertEqual(res["results"][0]["title"], "Toshkent")
 
 
 if __name__ == "__main__":

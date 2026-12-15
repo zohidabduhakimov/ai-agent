@@ -22,12 +22,39 @@ LANGUAGE_INSTRUCTIONS: dict[str, str] = {
     "ru": "Отвечай грамотно на русском языке.",
 }
 
+MODE_INSTRUCTIONS: dict[str, str] = {
+    "default": "",
+    "search": (
+        "FAOL REJIM — INTERNETDAN QIDIRISH: Savolga javob berishdan oldin albatta `web_search` vositasidan "
+        "foydalanib eng yangi va aniq ma'lumotlarni qidir, va javob oxirida asosiy manba havolalarini keltir."
+    ),
+    "image": (
+        "FAOL REJIM — RASM / VIZUAL YARATISH: Foydalanuvchi so'ragan rasm, logo, illyustratsiya, diagramma yoki "
+        "vizual kartani chiroyli, batafsil, gradient va boy detallarga ega bo'lgan mustaqil `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 500\">...</svg>` "
+        "shaklida yarat va albatta bitta ```svg ... ``` kod bloki ichida qaytar (tashqi rasm linklari ishlatma)."
+    ),
+    "canvas": (
+        "FAOL REJIM — CANVAS (KOD / WEB / HUJJAT STUDIO): Foydalanuvchi so'ragan kod, veb-sahifa (HTML/CSS/JS) "
+        "yoki hujjatni to'liq va ishga tayyor holatda yagona fenced kod bloki (masalan ```html ... ```, ```python ... ``` "
+        "yoki ```markdown ... ```) ichida qaytar, shunda Canvas oynasida darhol ko'rinadi va tahrirlanadi."
+    ),
+    "deep": (
+        "FAOL REJIM — CHUQUR TAHLIL: Muammoni bosqichma-bosqich chuqur tahlil qil, barcha chekka holatlarni tekshir, "
+        "kerak bo'lsa vositalar bilan tasdiqla va mukammal tuzilgan javob ber."
+    ),
+    "code": (
+        "FAOL REJIM — KOD VA HISOB-KITOB: Dasturlash va matematik masalalarga alohida e'tibor ber; "
+        "mavjud hisob-kitob/kod vositalari yordamida natijani tekshirib aniq yechim ber."
+    ),
+}
+
 
 def build_system_prompt(
     settings: AppSettings,
     *,
     tone: str = "balanced",
     language: str = "auto",
+    mode: str = "default",
 ) -> str:
     """Build the agent system prompt enforcing owner identity and safe chat preferences."""
     owner = settings.agent_owner.strip() or "Abduhakimov Zohidjon"
@@ -35,11 +62,13 @@ def build_system_prompt(
     if settings.public_chat_mode:
         tools_text = (
             "- `calculate`: Matematik ifodalar va formulalarni aniq hisoblash uchun.\n"
+            "- `web_search`: Internetdan dolzarb ma'lumotlarni qidirish uchun.\n"
             "- `get_current_datetime`: Joriy sana va vaqtni bilish uchun."
         )
     else:
         tools_text = (
             "- `calculate`: Matematik ifodalar va formulalarni aniq hisoblash uchun.\n"
+            "- `web_search`: Internetdan dolzarb ma'lumotlarni qidirish uchun.\n"
             "- `run_python`: Murakkab hisob-kitoblar, ma'lumotlarni tahlil qilish, algoritmlar va sandbox fayllar yaratish uchun Python kodini ishga tushirish.\n"
             "- `get_current_datetime`: Joriy sana va vaqtni bilish uchun.\n"
             "- `list_sandbox_files`, `read_sandbox_file`, `write_sandbox_file`: Sandbox ishchi papkasidagi fayllar bilan ishlash uchun."
@@ -47,6 +76,7 @@ def build_system_prompt(
 
     tone_rule = TONE_INSTRUCTIONS.get(tone, TONE_INSTRUCTIONS["balanced"])
     lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["auto"])
+    mode_rule = MODE_INSTRUCTIONS.get(mode, "")
 
     parts = [
         f"Sen {owner} ning shaxsiy Pro AI agentisan (muallifing va egang — {owner}).",
@@ -56,11 +86,13 @@ def build_system_prompt(
         f"Senda quyidagi vositalar (tools) mavjud:\n{tools_text}",
         (
             "Qoidalar:\n"
-            "1. Aniq hisob-kitob yoki sana/vaqt kerak bo'lsa, taxmin qilma — mavjud vositalardan foydalanib tekshir.\n"
+            "1. Aniq hisob-kitob, joriy sana yoki internet ma'lumoti kerak bo'lsa, taxmin qilma — mavjud vositalardan foydalanib tekshir.\n"
             "2. Agar kod ishga tushirish vositasi xato qaytarsa, xatoni tuzatib qayta urinib ko'r.\n"
             "3. Yakuniy javobni tushunarli, tartibli va foydalanuvchiga qulay shaklda ber."
         ),
     ]
+    if mode_rule:
+        parts.append(mode_rule)
     if settings.custom_instructions.strip():
         parts.append(f"Qo'shimcha ko'rsatmalar:\n{settings.custom_instructions.strip()}")
 
@@ -129,7 +161,8 @@ class AgentEngine:
         prefs = preferences if isinstance(preferences, dict) else {}
         tone = str(prefs.get("tone", "balanced"))
         language = str(prefs.get("language", "auto"))
-        return build_system_prompt(self.settings, tone=tone, language=language)
+        mode = str(prefs.get("mode", "default"))
+        return build_system_prompt(self.settings, tone=tone, language=language, mode=mode)
 
     def run_turn(
         self,
@@ -138,6 +171,7 @@ class AgentEngine:
         session_id: str | None = None,
         preferences: dict[str, Any] | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        canvas_context: dict[str, Any] | None = None,
         truncate_to: int | None = None,
         on_event: EventCallback | None = None,
     ) -> dict[str, Any]:
@@ -162,13 +196,24 @@ class AgentEngine:
         emit({"type": "session", "session_id": session.id, "title": session.title})
 
         active_system_prompt = self.resolve_system_prompt(preferences)
+        llm_prompt = prompt
+        if isinstance(canvas_context, dict) and canvas_context.get("content"):
+            c_lang = str(canvas_context.get("language", "text"))[:30]
+            c_body = str(canvas_context.get("content", ""))[:50_000]
+            llm_prompt = (
+                f"[Joriy Canvas kodi ({c_lang}):\n```{c_lang}\n{c_body}\n```]\n\n"
+                f"Foydalanuvchi so'rovi: {prompt}"
+            )
+
         if clean_attachments:
             provider_messages = self.provider.build_messages(
-                session.history, prompt, attachments=clean_attachments
+                session.history, llm_prompt, attachments=clean_attachments
             )
         else:
-            provider_messages = self.provider.build_messages(session.history, prompt)
+            provider_messages = self.provider.build_messages(session.history, llm_prompt)
         tool_steps: list[dict[str, Any]] = []
+        search_sources: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
         usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         final_text = ""
 
@@ -200,6 +245,16 @@ class AgentEngine:
                 started = time.perf_counter()
                 output = self.registry.execute(call.name, call.arguments)
                 duration_ms = round((time.perf_counter() - started) * 1000, 1)
+
+                if call.name == "web_search" and output.get("ok"):
+                    for item in output.get("results") or []:
+                        url = str(item.get("url", ""))
+                        if url and url not in seen_urls:
+                            seen_urls.add(url)
+                            search_sources.append({
+                                "title": str(item.get("title", url)),
+                                "url": url,
+                            })
 
                 step_record = {
                     "step": step_num,
@@ -242,6 +297,7 @@ class AgentEngine:
             "title": session.title,
             "reply": final_text,
             "tool_steps": tool_steps,
+            "sources": search_sources,
             "elapsed_ms": elapsed_ms,
             "usage": usage_totals,
         }
