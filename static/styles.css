@@ -1725,6 +1725,19 @@ html, body {
   gap: 6px;
 }
 
+.svg-render-bar .copy-btn {
+  color: var(--text);
+  border-color: var(--border-strong);
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.svg-render-bar .copy-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
 /* Canvas Split Panel */
 .canvas-panel {
   width: 46%;

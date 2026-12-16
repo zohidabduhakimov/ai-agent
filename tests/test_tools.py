@@ -7,8 +7,10 @@ from unittest.mock import patch
 from app.tools import (
     ToolRegistry,
     _DDGResultParser,
+    _detect_image_extension,
     _unwrap_ddg_url,
     calculate,
+    generate_image,
     get_current_datetime,
     list_sandbox_files,
     read_sandbox_file,
@@ -122,6 +124,40 @@ class ToolsTestCase(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["source"], "wikipedia")
             self.assertEqual(res["results"][0]["title"], "Toshkent")
+
+    def test_generate_image_validation_success_and_fallback(self) -> None:
+        fake_jpeg = b"\xff\xd8\xff\xe0" + b"x" * 300
+        fake_png = b"\x89PNG\r\n\x1a\n" + b"x" * 300
+        fake_webp = b"RIFF\x00\x00\x00\x00WEBP" + b"x" * 300
+
+        self.assertEqual(_detect_image_extension(fake_jpeg), ".jpg")
+        self.assertEqual(_detect_image_extension(fake_png), ".png")
+        self.assertEqual(_detect_image_extension(fake_webp), ".webp")
+        self.assertIsNone(_detect_image_extension(b"<html>error</html>"))
+        self.assertIsNone(_detect_image_extension(b"\xff\xd8\xff\xe0short"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            images_dir = Path(tmp) / "generated_images"
+            empty_res = generate_image("   ", images_dir=images_dir)
+            self.assertFalse(empty_res["ok"])
+
+            with patch("app.tools._generate_image_pollinations", return_value=(fake_jpeg, ".jpg")):
+                ok_res = generate_image("red sports car on mountain road", aspect="landscape", images_dir=images_dir)
+            self.assertTrue(ok_res["ok"])
+            self.assertEqual(ok_res["kind"], "raster")
+            self.assertTrue(ok_res["image_url"].startswith("/api/images/img_"))
+            self.assertTrue(ok_res["image_url"].endswith(".jpg"))
+            saved_name = ok_res["image_url"].split("/")[-1]
+            self.assertTrue((images_dir / saved_name).exists())
+
+            with patch("app.tools._generate_image_pollinations", side_effect=RuntimeError("rate limit")), patch(
+                "app.tools._generate_image_hf_space",
+                side_effect=RuntimeError("404"),
+            ):
+                fb_res = generate_image("snowy mountains", images_dir=images_dir)
+            self.assertFalse(fb_res["ok"])
+            self.assertEqual(fb_res["fallback"], "svg")
+            self.assertIn("robot", fb_res["note"].lower())
 
 
 if __name__ == "__main__":

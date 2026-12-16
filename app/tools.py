@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -8,17 +9,30 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
+import time
 from typing import Any, Callable
+import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 MAX_OUTPUT_CHARS = 8000
 MAX_FILE_READ_BYTES = 32_768
 MAX_EXPONENT = 1000
 MAX_FACTORIAL = 2000
+MAX_GENERATED_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_STORED_GENERATED_IMAGES = 200
+_BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36"
+_ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "square": (768, 768),
+    "landscape": (896, 512),
+    "portrait": (512, 896),
+}
+_GEMINI_IMAGE_BLOCKED_UNTIL = 0.0
 
 SAFE_MATH_CONSTANTS: dict[str, float] = {
     "pi": math.pi,
@@ -426,6 +440,263 @@ def web_search(query: str, max_results: int = 5) -> dict[str, Any]:
     return {"ok": True, "query": clean_query, "source": "none", "results": []}
 
 
+def _detect_image_extension(data: bytes) -> str | None:
+    """Verify image magic bytes and return safe file extension or None."""
+    if not data or len(data) < 256 or len(data) > MAX_GENERATED_IMAGE_BYTES:
+        return None
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def _save_generated_image(images_dir: Path, raw_bytes: bytes, ext: str) -> Path:
+    """Persist validated image bytes under generated_images and prune old files."""
+    images_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"img_{uuid.uuid4().hex[:20]}{ext}"
+    target = images_dir / filename
+    target.write_bytes(raw_bytes)
+
+    try:
+        files = sorted(
+            (p for p in images_dir.iterdir() if p.is_file() and p.name.startswith("img_")),
+            key=lambda p: p.stat().st_mtime_ns,
+        )
+        excess = len(files) - MAX_STORED_GENERATED_IMAGES
+        for old_file in files[: max(0, excess)]:
+            old_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return target
+
+
+def _fetch_http_bytes(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: int = 15,
+) -> bytes:
+    """Perform bounded HTTP GET/POST returning raw bytes."""
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("Unsupported URL scheme.")
+    req_headers = {"User-Agent": _BROWSER_UA}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST" if body is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(MAX_GENERATED_IMAGE_BYTES + 1)
+    if len(data) > MAX_GENERATED_IMAGE_BYTES:
+        raise ValueError("Generated image exceeds maximum allowed size.")
+    return data
+
+
+def _generate_image_pollinations(
+    prompt: str,
+    width: int,
+    height: int,
+    *,
+    api_key: str = "",
+) -> tuple[bytes, str] | None:
+    """Generate raster image via Pollinations (authenticated or free anonymous)."""
+    encoded = urllib.parse.quote(prompt, safe="")
+    seed = random.randint(1, 9_999_999)
+    if api_key:
+        url = f"https://gen.pollinations.ai/image/{encoded}?width={width}&height={height}&nologo=true&seed={seed}"
+        raw = _fetch_http_bytes(url, headers={"Authorization": f"Bearer {api_key}"}, timeout=22)
+        ext = _detect_image_extension(raw)
+        return (raw, ext) if ext else None
+
+    for model_name in ("turbo", ""):
+        model_q = f"model={model_name}&" if model_name else ""
+        url = f"https://image.pollinations.ai/prompt/{encoded}?{model_q}width={width}&height={height}&seed={seed}"
+        raw = _fetch_http_bytes(url, timeout=12)
+        ext = _detect_image_extension(raw)
+        if ext:
+            return raw, ext
+    return None
+
+
+def _generate_image_hf_inference(prompt: str, width: int, height: int, *, hf_token: str) -> tuple[bytes, str] | None:
+    """Generate raster image via Hugging Face Inference router when HF_TOKEN is set."""
+    url = "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell"
+    payload = json.dumps({"inputs": prompt, "parameters": {"width": width, "height": height}}).encode("utf-8")
+    raw = _fetch_http_bytes(
+        url,
+        headers={"Authorization": f"Bearer {hf_token}", "Content-Type": "application/json"},
+        body=payload,
+        timeout=25,
+    )
+    ext = _detect_image_extension(raw)
+    return (raw, ext) if ext else None
+
+
+def _generate_image_hf_space(prompt: str, width: int, height: int) -> tuple[bytes, str] | None:
+    """Try public FLUX.1-schnell Gradio Space (anonymous best-effort)."""
+    base = "https://black-forest-labs-flux-1-schnell.hf.space"
+    payload = json.dumps({"data": [prompt, 0, True, width, height, 4]}).encode("utf-8")
+    ev_raw = _fetch_http_bytes(
+        f"{base}/gradio_api/call/infer",
+        headers={"Content-Type": "application/json"},
+        body=payload,
+        timeout=12,
+    )
+    event_id = json.loads(ev_raw.decode("utf-8")).get("event_id")
+    if not event_id:
+        return None
+    sse_raw = _fetch_http_bytes(f"{base}/gradio_api/call/infer/{urllib.parse.quote(str(event_id), safe='')}", timeout=20)
+    sse_text = sse_raw.decode("utf-8", errors="replace")
+    image_url = ""
+    current_event = ""
+    for line in sse_text.splitlines():
+        if line.startswith("event:"):
+            current_event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:") and current_event == "complete":
+            parsed = json.loads(line.split(":", 1)[1].strip())
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                image_url = str(parsed[0].get("url") or "")
+            break
+    if not image_url.startswith(base + "/"):
+        return None
+    raw = _fetch_http_bytes(image_url, timeout=15)
+    ext = _detect_image_extension(raw)
+    return (raw, ext) if ext else None
+
+
+def _generate_image_openai(
+    prompt: str,
+    aspect: str,
+    *,
+    api_key: str,
+    base_url: str,
+) -> tuple[bytes, str] | None:
+    """Generate raster image via OpenAI Images API when configured."""
+    size_map = {"square": "1024x1024", "landscape": "1792x1024", "portrait": "1024x1792"}
+    endpoint = base_url.rstrip("/") + "/images/generations"
+    payload = json.dumps({
+        "model": "dall-e-3",
+        "prompt": prompt,
+        "size": size_map.get(aspect, "1024x1024"),
+        "response_format": "b64_json",
+    }).encode("utf-8")
+    raw_resp = _fetch_http_bytes(
+        endpoint,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        body=payload,
+        timeout=35,
+    )
+    parsed = json.loads(raw_resp.decode("utf-8"))
+    item = (parsed.get("data") or [{}])[0]
+    b64 = item.get("b64_json")
+    if not b64:
+        return None
+    raw = base64.b64decode(b64)
+    ext = _detect_image_extension(raw)
+    return (raw, ext) if ext else None
+
+
+def _generate_image_gemini(prompt: str, *, api_key: str) -> tuple[bytes, str] | None:
+    """Try native Gemini image generation if billing/quota is enabled."""
+    global _GEMINI_IMAGE_BLOCKED_UNTIL
+    if time.monotonic() < _GEMINI_IMAGE_BLOCKED_UNTIL:
+        return None
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
+    payload = json.dumps({
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
+    }).encode("utf-8")
+    try:
+        raw_resp = _fetch_http_bytes(
+            url,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            body=payload,
+            timeout=25,
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code in {403, 429}:
+            _GEMINI_IMAGE_BLOCKED_UNTIL = time.monotonic() + 3600
+        raise
+    parsed = json.loads(raw_resp.decode("utf-8"))
+    parts = parsed.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+    for part in parts:
+        inline = part.get("inlineData") or part.get("inline_data")
+        if isinstance(inline, dict) and inline.get("data"):
+            raw = base64.b64decode(inline["data"])
+            ext = _detect_image_extension(raw)
+            if ext:
+                return raw, ext
+    return None
+
+
+def generate_image(
+    prompt: str,
+    aspect: str = "landscape",
+    *,
+    images_dir: Path,
+    image_config: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Generate a raster image using configured or free providers, or instruct SVG fallback."""
+    clean_prompt = str(prompt or "").strip()[:600]
+    if not clean_prompt:
+        return {"ok": False, "error": "Rasm tavsifi (prompt) bo'sh bo'lmasligi kerak."}
+
+    clean_aspect = str(aspect or "landscape").strip().lower()
+    if clean_aspect not in _ASPECT_DIMENSIONS:
+        clean_aspect = "landscape"
+    width, height = _ASPECT_DIMENSIONS[clean_aspect]
+    cfg = image_config or {}
+    errors: list[str] = []
+
+    backends: list[tuple[str, Callable[[], tuple[bytes, str] | None]]] = []
+    if cfg.get("pollinations_api_key"):
+        backends.append(("pollinations", lambda: _generate_image_pollinations(clean_prompt, width, height, api_key=cfg["pollinations_api_key"])))
+    if cfg.get("hf_token"):
+        backends.append(("huggingface", lambda: _generate_image_hf_inference(clean_prompt, width, height, hf_token=cfg["hf_token"])))
+    if cfg.get("openai_api_key") and "openai.com" in cfg.get("openai_base_url", ""):
+        backends.append(("openai", lambda: _generate_image_openai(clean_prompt, clean_aspect, api_key=cfg["openai_api_key"], base_url=cfg.get("openai_base_url", "https://api.openai.com/v1"))))
+    if cfg.get("gemini_api_key"):
+        backends.append(("gemini", lambda: _generate_image_gemini(clean_prompt, api_key=cfg["gemini_api_key"])))
+
+    # Free keyless fallbacks
+    backends.append(("pollinations_free", lambda: _generate_image_pollinations(clean_prompt, width, height)))
+    backends.append(("hf_flux_space", lambda: _generate_image_hf_space(clean_prompt, width, height)))
+
+    for name, fn in backends:
+        try:
+            res = fn()
+            if res:
+                raw_bytes, ext = res
+                saved = _save_generated_image(images_dir, raw_bytes, ext)
+                image_url = f"/api/images/{saved.name}"
+                return {
+                    "ok": True,
+                    "kind": "raster",
+                    "provider": name,
+                    "image_url": image_url,
+                    "prompt_used": clean_prompt,
+                    "width": width,
+                    "height": height,
+                    "note": f"Rasm yaratildi. Foydalanuvchiga javobda `![Rasm]({image_url})` shaklida ko'rsat.",
+                }
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+
+    return {
+        "ok": False,
+        "fallback": "svg",
+        "prompt_used": clean_prompt,
+        "error": "; ".join(errors[:3]) if errors else "Rastr rasm serverlari hozir javob bermadi.",
+        "note": (
+            "Rastr rasm serverlari vaqtincha band yoki limit tugagan. "
+            "Endi foydalanuvchi so'ragan AYNAN shu mavzu bo'yicha (robot so'ralmagan bo'lsa aslo robot chizmasdan!) "
+            "chiroyli, gradientli va boy detallarga ega ```svg ... ``` rasm chizib ber."
+        ),
+    }
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     """Definition and handler for an agent tool."""
@@ -439,7 +710,7 @@ class ToolSpec:
 class ToolRegistry:
     """Registry holding all tools exposed to the LLM."""
 
-    SAFE_PUBLIC_TOOLS = {"calculate", "get_current_datetime", "web_search"}
+    SAFE_PUBLIC_TOOLS = {"calculate", "get_current_datetime", "web_search", "generate_image"}
 
     def __init__(
         self,
@@ -447,10 +718,14 @@ class ToolRegistry:
         sandbox_dir: Path,
         python_timeout_seconds: int = 15,
         public_safe_only: bool = False,
+        images_dir: Path | None = None,
+        image_config: dict[str, str] | None = None,
     ) -> None:
         self.sandbox_dir = sandbox_dir
         self.python_timeout_seconds = python_timeout_seconds
         self.public_safe_only = public_safe_only
+        self.images_dir = images_dir or (sandbox_dir / "_generated_images")
+        self.image_config = image_config or {}
         self._tools: dict[str, ToolSpec] = {}
         self._register_defaults()
 
@@ -526,6 +801,39 @@ class ToolRegistry:
                     "required": ["query"],
                 },
                 handler=lambda query, max_results=5: web_search(query, max_results=max_results),
+            ),
+            ToolSpec(
+                name="generate_image",
+                description=(
+                    "Generate a realistic image or artwork from a vivid, detailed ENGLISH description (`prompt`). "
+                    "Use ONLY when the user has specified what they want in the picture (if they only wrote a vague "
+                    "'rasm yarat' without naming a subject, ask them what image they want instead of guessing). "
+                    "Never invent a robot or AI character unless the user explicitly requested a robot."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "prompt": {
+                            "type": "string",
+                            "description": (
+                                "Detailed English visual prompt describing the exact subject, style, lighting, "
+                                "and scenery requested by the user."
+                            ),
+                        },
+                        "aspect": {
+                            "type": "string",
+                            "description": "Image aspect ratio: 'landscape' (default), 'square', or 'portrait'.",
+                            "enum": ["landscape", "square", "portrait"],
+                        },
+                    },
+                    "required": ["prompt"],
+                },
+                handler=lambda prompt, aspect="landscape": generate_image(
+                    prompt,
+                    aspect=aspect,
+                    images_dir=self.images_dir,
+                    image_config=self.image_config,
+                ),
             ),
             ToolSpec(
                 name="list_sandbox_files",

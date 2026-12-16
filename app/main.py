@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 import os
+import re
 import threading
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -29,6 +30,7 @@ MAX_BODY_BYTES = 16_777_216  # 16 MiB (supports image attachments)
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 
 
@@ -282,6 +284,20 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                         "history": session.history,
                     },
                 )
+                return
+
+            if path.startswith("/api/images/"):
+                image_name = unquote(path[len("/api/images/"):]).strip("/")
+                if not re.fullmatch(r"img_[0-9a-f]{16,32}\.(?:png|jpe?g|webp)", image_name):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Image not found."})
+                    return
+                images_root = settings.generated_images_dir.resolve()
+                target = (images_root / image_name).resolve()
+                if not target.is_relative_to(images_root) or not target.exists() or not target.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Image not found."})
+                    return
+                mime_type, _ = mimetypes.guess_type(str(target))
+                self._send_bytes(HTTPStatus.OK, mime_type or "application/octet-stream", target.read_bytes())
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."})

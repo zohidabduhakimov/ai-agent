@@ -257,7 +257,7 @@ class ApiAuthSecurityTestCase(unittest.TestCase):
                 with urllib.request.urlopen(f"{base_url}/api/tools", timeout=5) as resp:
                     tools_data = json.loads(resp.read().decode("utf-8"))
                 tool_names = {t["name"] for t in tools_data["tools"]}
-                self.assertEqual(tool_names, {"calculate", "get_current_datetime", "web_search"})
+                self.assertEqual(tool_names, {"calculate", "get_current_datetime", "web_search", "generate_image"})
                 self.assertNotIn("run_python", tool_names)
 
                 with urllib.request.urlopen(f"{base_url}/api/sessions", timeout=5) as resp:
@@ -285,6 +285,22 @@ class ApiAuthSecurityTestCase(unittest.TestCase):
                     chat_res = resp.read().decode("utf-8")
                     self.assertIn("144", chat_res)
                     self.assertIn('"sources"', chat_res)
+                    self.assertIn('"images"', chat_res)
+
+                img_dir = settings.generated_images_dir
+                img_dir.mkdir(parents=True, exist_ok=True)
+                sample_png = b"\x89PNG\r\n\x1a\n" + b"z" * 300
+                (img_dir / "img_0123456789abcdef0123.png").write_bytes(sample_png)
+                with urllib.request.urlopen(f"{base_url}/api/images/img_0123456789abcdef0123.png", timeout=5) as img_resp:
+                    self.assertEqual(img_resp.status, 200)
+                    self.assertEqual(img_resp.headers.get("Content-Type"), "image/png")
+                    self.assertEqual(img_resp.read(), sample_png)
+
+                for bad_path in ("/api/images/not_valid.png", "/api/images/../agent.db"):
+                    with self.assertRaises(urllib.error.HTTPError) as bad_ctx:
+                        urllib.request.urlopen(f"{base_url}{bad_path}", timeout=5)
+                    with bad_ctx.exception:
+                        self.assertEqual(bad_ctx.exception.code, 404)
             finally:
                 server.shutdown()
                 server.server_close()

@@ -35,6 +35,8 @@ class AppSettings:
     agent_owner: str = "Abduhakimov Zohidjon"
     temperature: float = 0.7
     custom_instructions: str = ""
+    hf_token: str = ""
+    pollinations_api_key: str = ""
     max_tool_steps: int = 8
     python_timeout_seconds: int = 15
     sandbox_dir: Path = DEFAULT_SANDBOX_DIR
@@ -43,6 +45,10 @@ class AppSettings:
     @property
     def db_path(self) -> Path:
         return self.data_dir / "agent.db"
+
+    @property
+    def generated_images_dir(self) -> Path:
+        return self.data_dir / "generated_images"
 
     @property
     def auth_enabled(self) -> bool:
@@ -119,6 +125,8 @@ def load_settings() -> AppSettings:
         agent_owner=os.getenv("AGENT_OWNER", "Abduhakimov Zohidjon").strip() or "Abduhakimov Zohidjon",
         temperature=temperature,
         custom_instructions=os.getenv("CUSTOM_INSTRUCTIONS", "").strip(),
+        hf_token=os.getenv("HF_TOKEN", "").strip(),
+        pollinations_api_key=os.getenv("POLLINATIONS_API_KEY", "").strip(),
         sandbox_dir=Path(sandbox_override) if sandbox_override else DEFAULT_SANDBOX_DIR,
         data_dir=Path(data_override) if data_override else DEFAULT_DATA_DIR,
     )

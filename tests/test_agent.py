@@ -123,6 +123,10 @@ class AgentEngineTestCase(unittest.TestCase):
         self.assertEqual(turn.tool_calls[0].name, "calculate")
         self.assertEqual(turn.raw_message["parts"][1]["thoughtSignature"], "SIG_XYZ_123")
 
+        tool_msg = provider.build_tool_result_message([(turn.tool_calls[0], {"ok": True, "result": 4})])
+        self.assertEqual(tool_msg[0]["role"], "user")
+        self.assertEqual(tool_msg[0]["parts"][0]["functionResponse"]["name"], "calculate")
+
     def test_openai_compatible_provider_allows_local_ollama_without_key(self) -> None:
         provider = OpenAICompatibleProvider(
             api_key="",
@@ -217,8 +221,46 @@ class AgentEngineTestCase(unittest.TestCase):
                 preferences={"mode": "canvas"},
             )
             self.assertIn("sources", res)
+            self.assertIn("images", res)
             sent_prompt = provider.calls[0][-1]["text"]
             self.assertIn("<button>Salom</button>", sent_prompt)
+
+    def test_image_mode_prevents_robot_default_and_collects_generated_images(self) -> None:
+        settings = AppSettings(public_chat_mode=True)
+        img_prompt = build_system_prompt(settings, mode="image")
+        self.assertIn("generate_image", img_prompt)
+        self.assertIn("robot", img_prompt.lower())
+
+        class FakeImageProvider(FakeToolProvider):
+            def generate(self, messages, *, system_prompt, tools):
+                self._step += 1
+                if self._step == 1:
+                    return ProviderTurn(
+                        text="",
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="call_img",
+                                name="generate_image",
+                                arguments={"prompt": "blue alpine lake with snowy peaks", "aspect": "landscape"},
+                            )
+                        ],
+                        raw_message={"role": "assistant", "tool_call": "generate_image"},
+                    )
+                return ProviderTurn(
+                    text="Mana rasm!",
+                    tool_calls=[],
+                    raw_message={"role": "assistant", "text": "Mana rasm!"},
+                )
+
+        fake_png = b"\x89PNG\r\n\x1a\n" + b"x" * 300
+        with tempfile.TemporaryDirectory() as tmp:
+            s = AppSettings(sandbox_dir=Path(tmp), data_dir=Path(tmp))
+            engine = AgentEngine(s, provider=FakeImageProvider())
+            with patch("app.tools._generate_image_pollinations", return_value=(fake_png, ".png")):
+                res = engine.run_turn("Ko'l va tog' rasmini yarat", preferences={"mode": "image"})
+            self.assertEqual(len(res["images"]), 1)
+            self.assertTrue(res["images"][0]["url"].startswith("/api/images/img_"))
+            self.assertTrue(res["images"][0]["url"].endswith(".png"))
 
 
 if __name__ == "__main__":

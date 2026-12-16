@@ -315,7 +315,7 @@ class GeminiProvider:
             }
             for call, output in results
         ]
-        return [{"role": "function", "parts": parts}]
+        return [{"role": "user", "parts": parts}]
 
 
 class OpenAICompatibleProvider:

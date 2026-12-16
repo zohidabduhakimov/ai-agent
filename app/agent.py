@@ -29,9 +29,16 @@ MODE_INSTRUCTIONS: dict[str, str] = {
         "foydalanib eng yangi va aniq ma'lumotlarni qidir, va javob oxirida asosiy manba havolalarini keltir."
     ),
     "image": (
-        "FAOL REJIM — RASM / VIZUAL YARATISH: Foydalanuvchi so'ragan rasm, logo, illyustratsiya, diagramma yoki "
-        "vizual kartani chiroyli, batafsil, gradient va boy detallarga ega bo'lgan mustaqil `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 500\">...</svg>` "
-        "shaklida yarat va albatta bitta ```svg ... ``` kod bloki ichida qaytar (tashqi rasm linklari ishlatma)."
+        "FAOL REJIM — RASM YARATISH:\n"
+        "1. Agar foydalanuvchi rasm mavzusini aniq aytmasdan faqat umumiy buyruq bersa (masalan: 'rasm yarat', "
+        "'rasm chiz', 'bitta rasm' kabi) va suhbatda oldingi mavzu ham bo'lmasa — o'zingcha robot yoki AI rasmi chizma! "
+        "Foydalanuvchidan qanday rasm yaratishni qisqacha so'ra va 3-4 ta misol keltir.\n"
+        "2. Foydalanuvchi nima rasmini xohlashini aytsa (masalan: mushuk, mashina, tog' manzarasi, portret, bino, kosmos), "
+        "darhol `generate_image` vositasini chaqir (`prompt` ni boy, aniq INGLIZ TILIDA yoz).\n"
+        "3. MUHIM: Foydalanuvchi o'zi aniq 'robot' deb so'ramaguncha ASLO robot, kiborg yoki AI qiyofasini chizma!\n"
+        "4. Agar `generate_image` `ok: true` va `image_url` qaytarsa, javobda `![Rasm](/api/images/...)` ko'rsat va qisqa izoh ber. "
+        "Agar rastr serverlar band bo'lib `fallback: 'svg'` qaytsa, aynan so'ralgan mavzuda (robot emas!) gradientli, silliq va chiroyli "
+        "mustaqil `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 500\">...</svg>` yaratib bitta ```svg ... ``` kod blokida qaytar."
     ),
     "canvas": (
         "FAOL REJIM — CANVAS (KOD / WEB / HUJJAT STUDIO): Foydalanuvchi so'ragan kod, veb-sahifa (HTML/CSS/JS) "
@@ -63,12 +70,14 @@ def build_system_prompt(
         tools_text = (
             "- `calculate`: Matematik ifodalar va formulalarni aniq hisoblash uchun.\n"
             "- `web_search`: Internetdan dolzarb ma'lumotlarni qidirish uchun.\n"
+            "- `generate_image`: Foydalanuvchi aniq mavzudagi rasm so'raganda rasm yaratish uchun.\n"
             "- `get_current_datetime`: Joriy sana va vaqtni bilish uchun."
         )
     else:
         tools_text = (
             "- `calculate`: Matematik ifodalar va formulalarni aniq hisoblash uchun.\n"
             "- `web_search`: Internetdan dolzarb ma'lumotlarni qidirish uchun.\n"
+            "- `generate_image`: Foydalanuvchi aniq mavzudagi rasm so'raganda rasm yaratish uchun.\n"
             "- `run_python`: Murakkab hisob-kitoblar, ma'lumotlarni tahlil qilish, algoritmlar va sandbox fayllar yaratish uchun Python kodini ishga tushirish.\n"
             "- `get_current_datetime`: Joriy sana va vaqtni bilish uchun.\n"
             "- `list_sandbox_files`, `read_sandbox_file`, `write_sandbox_file`: Sandbox ishchi papkasidagi fayllar bilan ishlash uchun."
@@ -88,7 +97,8 @@ def build_system_prompt(
             "Qoidalar:\n"
             "1. Aniq hisob-kitob, joriy sana yoki internet ma'lumoti kerak bo'lsa, taxmin qilma — mavjud vositalardan foydalanib tekshir.\n"
             "2. Agar kod ishga tushirish vositasi xato qaytarsa, xatoni tuzatib qayta urinib ko'r.\n"
-            "3. Yakuniy javobni tushunarli, tartibli va foydalanuvchiga qulay shaklda ber."
+            "3. Yakuniy javobni tushunarli, tartibli va foydalanuvchiga qulay shaklda ber.\n"
+            "4. Rasm yaratish so'ralganda mavzu aniq bo'lsa `generate_image` dan foydalan; agar faqat 'rasm yarat' deb mavzu aytilmasa, avval qanday rasm kerakligini so'ra va hech qachon o'zingcha robot chizma."
         ),
     ]
     if mode_rule:
@@ -151,6 +161,14 @@ class AgentEngine:
             sandbox_dir=settings.sandbox_dir,
             python_timeout_seconds=settings.python_timeout_seconds,
             public_safe_only=settings.public_chat_mode,
+            images_dir=settings.generated_images_dir,
+            image_config={
+                "gemini_api_key": settings.gemini_api_key,
+                "openai_api_key": settings.openai_api_key,
+                "openai_base_url": settings.openai_base_url,
+                "hf_token": settings.hf_token,
+                "pollinations_api_key": settings.pollinations_api_key,
+            },
         )
         self.sessions: SessionStoreProtocol = sessions or SQLiteSessionStore(settings.db_path)
         self._custom_system_prompt = system_prompt
@@ -214,6 +232,8 @@ class AgentEngine:
         tool_steps: list[dict[str, Any]] = []
         search_sources: list[dict[str, str]] = []
         seen_urls: set[str] = set()
+        generated_images: list[dict[str, str]] = []
+        seen_images: set[str] = set()
         usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         final_text = ""
 
@@ -255,6 +275,16 @@ class AgentEngine:
                                 "title": str(item.get("title", url)),
                                 "url": url,
                             })
+
+                if call.name == "generate_image" and output.get("ok"):
+                    image_url = str(output.get("image_url", ""))
+                    if image_url and image_url not in seen_images:
+                        seen_images.add(image_url)
+                        generated_images.append({
+                            "url": image_url,
+                            "prompt": str(output.get("prompt_used", "")),
+                            "provider": str(output.get("provider", "")),
+                        })
 
                 step_record = {
                     "step": step_num,
@@ -298,6 +328,7 @@ class AgentEngine:
             "reply": final_text,
             "tool_steps": tool_steps,
             "sources": search_sources,
+            "images": generated_images,
             "elapsed_ms": elapsed_ms,
             "usage": usage_totals,
         }

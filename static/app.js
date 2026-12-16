@@ -65,6 +65,15 @@ const MODE_LABELS = {
   code: "🧮 Hisob-kitob va Kod",
 };
 
+const MODE_PLACEHOLDERS = {
+  default: "Xabar yozing...",
+  search: "Internetdan nimani qidiray?",
+  image: "Qanday rasm yaratay? (Masalan: tog' manzarasi, sport mashinasi, mushukcha...)",
+  canvas: "Canvas uchun sayt, kod yoki hujjat tavsifini yozing...",
+  deep: "Chuqur tahlil qilinadigan savolni yozing...",
+  code: "Hisob-kitob yoki dasturlash masalasini yozing...",
+};
+
 const el = {
   appShell: document.getElementById("appShell"),
   loginOverlay: document.getElementById("loginOverlay"),
@@ -354,11 +363,24 @@ function renderMarkdownSafe(rawText) {
   const segments = normalized.split(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g);
   for (let i = 0; i < segments.length; i++) {
     if (i % 3 === 0) {
-      const textChunk = segments[i].trim();
-      if (!textChunk) continue;
-      const blocks = textChunk.split(/\n{2,}/);
+      const preparedChunk = segments[i]
+        .replace(
+          /!\[([^\]]*)\]\((\/api\/images\/img_[0-9a-f]{16,32}\.(?:png|jpe?g|webp))\)/gi,
+          "\n\n![$1]($2)\n\n"
+        )
+        .trim();
+      if (!preparedChunk) continue;
+      const blocks = preparedChunk.split(/\n{2,}/);
       for (const block of blocks) {
         const lines = block.split("\n");
+        const imgMatch =
+          lines.length === 1
+            ? lines[0].trim().match(/^!\[([^\]]*)\]\((\/api\/images\/img_[0-9a-f]{16,32}\.(?:png|jpe?g|webp))\)$/i)
+            : null;
+        if (imgMatch) {
+          container.appendChild(createGeneratedImageCard(imgMatch[2], imgMatch[1] || "Yaratilgan rasm"));
+          continue;
+        }
         const tableEl = parseTableBlock(lines);
         if (tableEl) {
           container.appendChild(tableEl);
@@ -509,6 +531,94 @@ function createSvgVisualCard(svgText) {
   bar.append(label, actions);
   card.append(stage, bar);
   return card;
+}
+
+function isSafeGeneratedImageUrl(url) {
+  return /^\/api\/images\/img_[0-9a-f]{16,32}\.(?:png|jpe?g|webp)$/i.test(String(url || "").trim());
+}
+
+function createGeneratedImageCard(imageUrl, altText = "Yaratilgan rasm") {
+  const safeUrl = isSafeGeneratedImageUrl(imageUrl) ? String(imageUrl).trim() : "";
+  const card = document.createElement("div");
+  card.className = "svg-render-card generated-image-card";
+  if (!safeUrl) return card;
+
+  const stage = document.createElement("div");
+  stage.className = "svg-render-stage";
+  const img = document.createElement("img");
+  img.src = safeUrl;
+  img.alt = altText || "Yaratilgan rasm";
+  img.loading = "lazy";
+  stage.appendChild(img);
+
+  const bar = document.createElement("div");
+  bar.className = "svg-render-bar";
+  const label = document.createElement("span");
+  label.textContent = "🖼 Yaratilgan rasm";
+
+  const actions = document.createElement("div");
+  actions.className = "svg-bar-actions";
+
+  const fileName = safeUrl.split("/").pop() || "ai-agent-rasm.jpg";
+  const dlLink = document.createElement("a");
+  dlLink.className = "copy-btn";
+  dlLink.href = safeUrl;
+  dlLink.download = fileName;
+  dlLink.textContent = "⬇ Yuklab olish";
+
+  const openLink = document.createElement("a");
+  openLink.className = "copy-btn";
+  openLink.href = safeUrl;
+  openLink.target = "_blank";
+  openLink.rel = "noopener noreferrer";
+  openLink.textContent = "↗ Ochish";
+
+  actions.append(dlLink, openLink);
+  bar.append(label, actions);
+  card.append(stage, bar);
+  return card;
+}
+
+function extractImagesFromToolSteps(toolSteps) {
+  const list = [];
+  const seen = new Set();
+  for (const step of toolSteps || []) {
+    if (step?.name === "generate_image" && step?.output?.ok && isSafeGeneratedImageUrl(step.output.image_url)) {
+      const url = step.output.image_url;
+      if (!seen.has(url)) {
+        seen.add(url);
+        list.push({ url, prompt: step.output.prompt_used || "Yaratilgan rasm" });
+      }
+    }
+  }
+  return list;
+}
+
+function extractSourcesFromToolSteps(toolSteps) {
+  const list = [];
+  const seen = new Set();
+  for (const step of toolSteps || []) {
+    if (step?.name === "web_search" && step?.output?.ok) {
+      for (const item of step.output.results || []) {
+        const url = String(item?.url || "");
+        if ((url.startsWith("http://") || url.startsWith("https://")) && !seen.has(url)) {
+          seen.add(url);
+          list.push({ title: String(item.title || url), url });
+        }
+      }
+    }
+  }
+  return list;
+}
+
+function renderMissingGeneratedImages(container, imagesList, replyText) {
+  const raw = String(replyText || "");
+  for (const item of imagesList || []) {
+    const url = String(item?.url || "");
+    if (!isSafeGeneratedImageUrl(url)) continue;
+    if (raw.includes(url)) continue;
+    container.appendChild(createGeneratedImageCard(url, item?.prompt || "Yaratilgan rasm"));
+  }
 }
 
 function downloadTextFile(filename, content, mimeType = "text/plain;charset=utf-8") {
@@ -724,6 +834,7 @@ function setActiveMode(mode) {
   document.querySelectorAll("#plusMenu .plus-item[data-mode]").forEach((btn) => {
     btn.classList.toggle("active", btn.getAttribute("data-mode") === state.activeMode);
   });
+  el.promptInput.placeholder = MODE_PLACEHOLDERS[state.activeMode] || MODE_PLACEHOLDERS.default;
   syncComposerMetaBar();
   if (state.activeMode === "canvas" && !state.canvas.open) {
     openCanvasWith(state.canvas.language, state.canvas.content, false);
@@ -935,7 +1046,12 @@ function createAssistantMessageSlot(existingItem = null, userIndexForRegen = nul
     }
     const rendered = renderMarkdownSafe(existingItem.text || "");
     if (rendered) contentBox.appendChild(rendered);
-    renderSourcesRow(bubble, existingItem.sources);
+    renderMissingGeneratedImages(
+      contentBox,
+      existingItem.images || extractImagesFromToolSteps(existingItem.tool_steps),
+      existingItem.text || ""
+    );
+    renderSourcesRow(bubble, existingItem.sources || extractSourcesFromToolSteps(existingItem.tool_steps));
     buildAssistantFooter(bubble, existingItem.text || "", {}, userIndexForRegen);
   }
 
@@ -1090,6 +1206,8 @@ async function loadSession(sessionId) {
     role: item.role,
     text: item.text || "",
     tool_steps: item.tool_steps || [],
+    sources: extractSourcesFromToolSteps(item.tool_steps),
+    images: extractImagesFromToolSteps(item.tool_steps),
   }));
   el.chatTitle.textContent = data.title || "Suhbat";
   rerenderFromTranscript();
@@ -1239,11 +1357,13 @@ async function sendMessage(prompt, opts = {}) {
             text: replyText,
             tool_steps: payload.tool_steps || [],
             sources: payload.sources || [],
+            images: payload.images || [],
           });
           updateStatsUI();
 
           const rendered = renderMarkdownSafe(replyText);
           if (rendered) slot.contentBox.appendChild(rendered);
+          renderMissingGeneratedImages(slot.contentBox, payload.images, replyText);
           renderSourcesRow(slot.bubble, payload.sources);
           buildAssistantFooter(
             slot.bubble,
