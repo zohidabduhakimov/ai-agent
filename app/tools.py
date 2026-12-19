@@ -636,15 +636,21 @@ def _remove_bg_hf_space(image_bytes: bytes, filename: str, mime_type: str) -> tu
     return (raw, ext) if ext else None
 
 
-def remove_image_background(
-    image_index: int = 1,
-    *,
+_WALLPAPER_PRESETS: dict[str, tuple[int, int, str]] = {
+    "laptop": (1920, 1080, "Noutbuk foni (16:9)"),
+    "phone": (1080, 1920, "Telefon foni (9:16)"),
+    "square": (1080, 1080, "Kvadrat (1:1)"),
+    "banner": (1600, 900, "Keng ekran (16:9)"),
+}
+
+
+def _validate_attached_image_index(
+    image_index: int,
     uploaded_images: list[dict[str, Any]],
-    images_dir: Path,
-) -> dict[str, Any]:
-    """Remove the background from an attached user image, returning a transparent PNG."""
+) -> tuple[int | None, dict[str, Any] | None]:
+    """Validate 1-based attachment index and return (idx, None) or (None, error_dict)."""
     if not uploaded_images:
-        return {
+        return None, {
             "ok": False,
             "error": "Hozircha rasm biriktirilmagan. Avval '+' -> 'Fayllarni yuklash' orqali rasm yuboring.",
         }
@@ -653,10 +659,60 @@ def remove_image_background(
     except (TypeError, ValueError):
         idx = 1
     if idx < 1 or idx > len(uploaded_images):
-        return {
+        return None, {
             "ok": False,
             "error": f"Rasm raqami noto'g'ri ({idx}). Mavjud rasmlar soni: {len(uploaded_images)}.",
         }
+    return idx, None
+
+
+def adapt_uploaded_image(
+    preset: str = "laptop",
+    fit_mode: str = "blur_backdrop",
+    image_index: int = 1,
+    *,
+    uploaded_images: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Adapt an uploaded user image to a laptop/phone/square screen resolution in the browser."""
+    idx, err = _validate_attached_image_index(image_index, uploaded_images)
+    if err is not None or idx is None:
+        return err or {"ok": False, "error": "Rasm topilmadi."}
+
+    clean_preset = str(preset or "laptop").strip().lower()
+    if clean_preset not in _WALLPAPER_PRESETS:
+        clean_preset = "laptop"
+    clean_fit = str(fit_mode or "blur_backdrop").strip().lower()
+    if clean_fit not in {"blur_backdrop", "cover"}:
+        clean_fit = "blur_backdrop"
+    width, height, label = _WALLPAPER_PRESETS[clean_preset]
+
+    return {
+        "ok": True,
+        "kind": "client_action",
+        "client_action": "adapt_image",
+        "image_index": idx,
+        "preset": clean_preset,
+        "fit_mode": clean_fit,
+        "width": width,
+        "height": height,
+        "label": label,
+        "note": (
+            f"Yuborilgan rasm {width}x{height} ({label}) o'lchamiga moslashtirilmoqda! "
+            "Foydalanuvchiga tayyor rasm pastda chiqishini qisqacha yoz. HECH QANDAY SVG YOKI XML KOD YOZMA."
+        ),
+    }
+
+
+def remove_image_background(
+    image_index: int = 1,
+    *,
+    uploaded_images: list[dict[str, Any]],
+    images_dir: Path,
+) -> dict[str, Any]:
+    """Remove the background from an attached user image, returning a transparent PNG."""
+    idx, err = _validate_attached_image_index(image_index, uploaded_images)
+    if err is not None or idx is None:
+        return err or {"ok": False, "error": "Rasm topilmadi."}
 
     att = uploaded_images[idx - 1]
     raw_bytes = base64.b64decode(att["data"])
@@ -836,6 +892,7 @@ class ToolRegistry:
         "web_search",
         "generate_image",
         "remove_image_background",
+        "adapt_uploaded_image",
     }
 
     def __init__(
@@ -981,6 +1038,40 @@ class ToolRegistry:
                     image_index=image_index,
                     uploaded_images=[],
                     images_dir=self.images_dir,
+                ),
+            ),
+            ToolSpec(
+                name="adapt_uploaded_image",
+                description=(
+                    "Adapt/resize/frame the user's own uploaded image for a laptop wallpaper (1920x1080, 16:9), "
+                    "phone wallpaper (1080x1920, 9:16), square avatar (1080x1080), or widescreen banner (1600x900). "
+                    "Always prefer this instead of generate_image when the user uploaded an image and asks to fit "
+                    "or resize it for a screen or wallpaper."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "preset": {
+                            "type": "string",
+                            "description": "Target screen preset: 'laptop' (1920x1080), 'phone' (1080x1920), 'square' (1080x1080), or 'banner' (1600x900).",
+                            "enum": ["laptop", "phone", "square", "banner"],
+                        },
+                        "fit_mode": {
+                            "type": "string",
+                            "description": "'blur_backdrop' preserves full photo with blurred ambient edges; 'cover' fills edge-to-edge.",
+                            "enum": ["blur_backdrop", "cover"],
+                        },
+                        "image_index": {
+                            "type": "integer",
+                            "description": "1-based index of the attached image in this turn (default 1).",
+                        },
+                    },
+                },
+                handler=lambda preset="laptop", fit_mode="blur_backdrop", image_index=1: adapt_uploaded_image(
+                    preset=preset,
+                    fit_mode=fit_mode,
+                    image_index=image_index,
+                    uploaded_images=[],
                 ),
             ),
             ToolSpec(

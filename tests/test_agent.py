@@ -361,6 +361,41 @@ class AgentEngineTestCase(unittest.TestCase):
         sent_voice = mock_post.call_args[0][1]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"]
         self.assertEqual(sent_voice, "Charon")
 
+    def test_adapt_uploaded_image_in_run_turn(self) -> None:
+        settings = AppSettings(public_chat_mode=True)
+        self.assertIn("adapt_uploaded_image", build_system_prompt(settings))
+
+        class FakeAdaptProvider(FakeToolProvider):
+            def build_messages(self, history, user_prompt, attachments=None):
+                return [{"role": "user", "text": user_prompt, "attachments": attachments or []}]
+
+            def generate(self, messages, *, system_prompt, tools):
+                self._step += 1
+                if self._step == 1:
+                    return ProviderTurn(
+                        text="",
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="call_adapt",
+                                name="adapt_uploaded_image",
+                                arguments={"preset": "laptop", "fit_mode": "blur_backdrop", "image_index": 1},
+                            )
+                        ],
+                        raw_message={"role": "assistant", "tool_call": "adapt_uploaded_image"},
+                    )
+                return ProviderTurn(text="Noutbuk foniga moslandi!", tool_calls=[], raw_message={"role": "assistant", "text": "ok"})
+
+        tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        att = [{"kind": "image", "name": "cub.png", "mime_type": "image/png", "data": tiny_png_b64}]
+        with tempfile.TemporaryDirectory() as tmp:
+            s = AppSettings(sandbox_dir=Path(tmp), data_dir=Path(tmp))
+            res = AgentEngine(s, provider=FakeAdaptProvider()).run_turn(
+                "noutbok foniga moslab ber",
+                attachments=att,
+            )
+        self.assertEqual(res["client_actions"][0]["type"], "adapt_image")
+        self.assertEqual((res["client_actions"][0]["width"], res["client_actions"][0]["height"]), (1920, 1080))
+
 
 if __name__ == "__main__":
     unittest.main()

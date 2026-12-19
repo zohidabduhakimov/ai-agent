@@ -9,6 +9,7 @@ from app.tools import (
     _DDGResultParser,
     _detect_image_extension,
     _unwrap_ddg_url,
+    adapt_uploaded_image,
     calculate,
     generate_image,
     get_current_datetime,
@@ -183,6 +184,22 @@ class ToolsTestCase(unittest.TestCase):
             self.assertTrue(cli_res["ok"])
             self.assertEqual(cli_res["client_action"], "remove_bg")
             self.assertEqual(cli_res["image_index"], 1)
+
+    def test_adapt_uploaded_image_presets(self) -> None:
+        uploaded = [{"kind": "image", "name": "cub.jpg", "mime_type": "image/jpeg", "data": "abc"}]
+        missing = adapt_uploaded_image("laptop", uploaded_images=[])
+        self.assertFalse(missing["ok"])
+
+        res_laptop = adapt_uploaded_image("laptop", "blur_backdrop", 1, uploaded_images=uploaded)
+        self.assertTrue(res_laptop["ok"])
+        self.assertEqual(res_laptop["client_action"], "adapt_image")
+        self.assertEqual((res_laptop["width"], res_laptop["height"]), (1920, 1080))
+        self.assertEqual(res_laptop["fit_mode"], "blur_backdrop")
+
+        res_phone = adapt_uploaded_image("phone", "cover", 1, uploaded_images=uploaded)
+        self.assertTrue(res_phone["ok"])
+        self.assertEqual((res_phone["width"], res_phone["height"]), (1080, 1920))
+        self.assertEqual(res_phone["fit_mode"], "cover")
 
 
 if __name__ == "__main__":

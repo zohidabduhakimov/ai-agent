@@ -276,7 +276,14 @@ class ApiAuthSecurityTestCase(unittest.TestCase):
                 tool_names = {t["name"] for t in tools_data["tools"]}
                 self.assertEqual(
                     tool_names,
-                    {"calculate", "get_current_datetime", "web_search", "generate_image", "remove_image_background"},
+                    {
+                        "calculate",
+                        "get_current_datetime",
+                        "web_search",
+                        "generate_image",
+                        "remove_image_background",
+                        "adapt_uploaded_image",
+                    },
                 )
                 self.assertNotIn("run_python", tool_names)
 

@@ -6,7 +6,7 @@ from typing import Any, Callable, Protocol
 from app.config import AppSettings
 from app.providers import LLMProvider, ToolCallRequest, build_provider, normalize_attachments
 from app.storage import AgentSession, SQLiteSessionStore
-from app.tools import ToolRegistry, remove_image_background
+from app.tools import ToolRegistry, adapt_uploaded_image, remove_image_background
 
 TONE_INSTRUCTIONS: dict[str, str] = {
     "balanced": "Tabiiy, aniq va muvozanatli uslubda javob ber.",
@@ -38,8 +38,8 @@ MODE_INSTRUCTIONS: dict[str, str] = {
         "3. MUHIM: Foydalanuvchi o'zi aniq 'robot' deb so'ramaguncha ASLO robot, kiborg yoki AI qiyofasini chizma!\n"
         "4. Agar `generate_image` `ok: true` va `image_url` qaytarsa, javobda `![Rasm](/api/images/...)` ko'rsat va qisqa izoh ber. "
         "Agar rastr serverlar band bo'lib `fallback: 'svg'` qaytsa, aynan so'ralgan mavzuda (robot emas!) gradientli, silliq va chiroyli "
-        "mustaqil `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 500\">...</svg>` yaratib bitta ```svg ... ``` kod blokida qaytar.\n"
-        "5. Agar foydalanuvchi rasm biriktirib orqa fonini olib tashlashni so'rasa, `remove_image_background` vositasini chaqir."
+        "mustaqil `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 500\">...</svg>` yaratib albatta ```svg ... ``` kod blokida qaytar (aslo ```xml ishlatma).\n"
+        "5. Agar foydalanuvchi rasm biriktirib orqa fonini olib tashlashni so'rasa `remove_image_background`, agar noutbuk/telefon ekraniga moslashni so'rasa `adapt_uploaded_image` vositasini chaqir."
     ),
     "canvas": (
         "FAOL REJIM — CANVAS (KOD / WEB / HUJJAT STUDIO): Foydalanuvchi so'ragan kod, veb-sahifa (HTML/CSS/JS) "
@@ -73,6 +73,7 @@ def build_system_prompt(
             "- `web_search`: Internetdan dolzarb ma'lumotlarni qidirish uchun.\n"
             "- `generate_image`: Foydalanuvchi aniq mavzudagi rasm so'raganda rasm yaratish uchun.\n"
             "- `remove_image_background`: Foydalanuvchi yuborgan rasmning orqa fonini olib tashlab shaffof PNG qilish uchun.\n"
+            "- `adapt_uploaded_image`: Foydalanuvchi yuborgan rasmni noutbuk (16:9), telefon (9:16) yoki kvadrat o'lchamga moslab berish uchun.\n"
             "- `get_current_datetime`: Joriy sana va vaqtni bilish uchun."
         )
     else:
@@ -81,6 +82,7 @@ def build_system_prompt(
             "- `web_search`: Internetdan dolzarb ma'lumotlarni qidirish uchun.\n"
             "- `generate_image`: Foydalanuvchi aniq mavzudagi rasm so'raganda rasm yaratish uchun.\n"
             "- `remove_image_background`: Foydalanuvchi yuborgan rasmning orqa fonini olib tashlab shaffof PNG qilish uchun.\n"
+            "- `adapt_uploaded_image`: Foydalanuvchi yuborgan rasmni noutbuk (16:9), telefon (9:16) yoki kvadrat o'lchamga moslab berish uchun.\n"
             "- `run_python`: Murakkab hisob-kitoblar, ma'lumotlarni tahlil qilish, algoritmlar va sandbox fayllar yaratish uchun Python kodini ishga tushirish.\n"
             "- `get_current_datetime`: Joriy sana va vaqtni bilish uchun.\n"
             "- `list_sandbox_files`, `read_sandbox_file`, `write_sandbox_file`: Sandbox ishchi papkasidagi fayllar bilan ishlash uchun."
@@ -101,8 +103,9 @@ def build_system_prompt(
             "1. Aniq hisob-kitob, joriy sana yoki internet ma'lumoti kerak bo'lsa, taxmin qilma — mavjud vositalardan foydalanib tekshir.\n"
             "2. Agar kod ishga tushirish vositasi xato qaytarsa, xatoni tuzatib qayta urinib ko'r.\n"
             "3. Yakuniy javobni tushunarli, tartibli va foydalanuvchiga qulay shaklda ber.\n"
-            "4. Rasm yaratish so'ralganda mavzu aniq bo'lsa `generate_image` dan foydalan; agar faqat 'rasm yarat' deb mavzu aytilmasa, avval qanday rasm kerakligini so'ra va hech qachon o'zingcha robot chizma.\n"
-            "5. Agar foydalanuvchi rasm biriktirib uning orqa fonini olib tashlash / yo'q qilish / shaffof qilishni so'rasa, 'imkoniyatim yo'q' dema — darhol `remove_image_background` vositasini chaqir."
+            "4. Rasm yaratish so'ralganda mavzu aniq bo'lsa `generate_image` dan foydalan; agar faqat 'rasm yarat' deb mavzu aytilmasa, avval qanday rasm kerakligini so'ra va hech qachon o'zingcha robot chizma. SVG chizsang albatta ```svg kod bloki ishlat (```xml emas).\n"
+            "5. Agar foydalanuvchi rasm biriktirib uning orqa fonini olib tashlash / yo'q qilish / shaffof qilishni so'rasa, 'imkoniyatim yo'q' dema — darhol `remove_image_background` vositasini chaqir.\n"
+            "6. Agar foydalanuvchi rasm yuborib uni noutbuk/kompyuter/telefon foniga yoki ma'lum o'lchamga moslashni so'rasa, aslo `generate_image` chaqirma va SVG/XML kod yozma — darhol `adapt_uploaded_image` vositasini chaqir."
         ),
     ]
     if mode_rule:
@@ -257,7 +260,13 @@ class AgentEngine:
                 image_index=image_index,
                 uploaded_images=image_attachments,
                 images_dir=self.registry.images_dir,
-            )
+            ),
+            "adapt_uploaded_image": lambda preset="laptop", fit_mode="blur_backdrop", image_index=1: adapt_uploaded_image(
+                preset=preset,
+                fit_mode=fit_mode,
+                image_index=image_index,
+                uploaded_images=image_attachments,
+            ),
         }
         usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         final_text = ""
@@ -301,7 +310,7 @@ class AgentEngine:
                                 "url": url,
                             })
 
-                if call.name in {"generate_image", "remove_image_background"} and output.get("ok"):
+                if call.name in {"generate_image", "remove_image_background", "adapt_uploaded_image"} and output.get("ok"):
                     image_url = str(output.get("image_url", ""))
                     if image_url and image_url not in seen_images:
                         seen_images.add(image_url)
@@ -312,10 +321,14 @@ class AgentEngine:
                             "transparent": bool(output.get("transparent", False)),
                         })
                     elif output.get("client_action"):
-                        client_actions.append({
+                        action_item: dict[str, Any] = {
                             "type": str(output["client_action"]),
                             "image_index": int(output.get("image_index", 1)),
-                        })
+                        }
+                        for extra_k in ("preset", "fit_mode", "width", "height", "label"):
+                            if extra_k in output:
+                                action_item[extra_k] = output[extra_k]
+                        client_actions.append(action_item)
 
                 step_record = {
                     "step": step_num,

@@ -374,6 +374,19 @@ function parseTableBlock(lines) {
   return wrap;
 }
 
+function extractRenderableSvg(lang, codeText) {
+  const cleanLang = String(lang || "").toLowerCase();
+  if (!["svg", "xml", "", "html", "htm"].includes(cleanLang)) return "";
+  const raw = String(codeText || "").trim();
+  if (/<!doctype|<html/i.test(raw)) return "";
+  if (/<svg[\s>]/i.test(raw)) {
+    const start = raw.search(/<svg[\s>]/i);
+    const body = raw.slice(start);
+    return /<\/svg>/i.test(body) ? body : `${body}\n</svg>`;
+  }
+  return "";
+}
+
 function renderMarkdownSafe(rawText) {
   if (!rawText) return "";
   const container = document.createElement("div");
@@ -449,9 +462,12 @@ function renderMarkdownSafe(rawText) {
       const codeText = segments[i + 1] || "";
       i += 1;
 
-      if (lang === "svg" && codeText.includes("<svg")) {
-        container.appendChild(createSvgVisualCard(codeText));
-        continue;
+      if (lang === "svg" || lang === "xml" || lang === "" || lang === "html") {
+        const svgMarkup = extractRenderableSvg(lang, codeText);
+        if (svgMarkup) {
+          container.appendChild(createSvgVisualCard(svgMarkup));
+          continue;
+        }
       }
 
       const wrapper = document.createElement("div");
@@ -725,6 +741,116 @@ async function runClientBackgroundRemoval(attachment, containerBox) {
   }
 }
 
+async function renderAdaptedCanvasBlob(img, targetW, targetH, mode) {
+  const c = document.createElement("canvas");
+  c.width = targetW;
+  c.height = targetH;
+  const ctx = c.getContext("2d");
+  const iw = img.naturalWidth || img.width;
+  const ih = img.naturalHeight || img.height;
+
+  if (mode === "cover") {
+    const scale = Math.max(targetW / iw, targetH / ih);
+    const dw = iw * scale;
+    const dh = ih * scale;
+    ctx.drawImage(img, (targetW - dw) / 2, (targetH - dh) / 2, dw, dh);
+  } else {
+    const bgScale = Math.max(targetW / iw, targetH / ih) * 1.08;
+    const bw = iw * bgScale;
+    const bh = ih * bgScale;
+    ctx.save();
+    ctx.filter = "blur(36px) brightness(0.62) saturate(1.15)";
+    ctx.drawImage(img, (targetW - bw) / 2, (targetH - bh) / 2, bw, bh);
+    ctx.restore();
+
+    const fgScale = Math.min((targetW * 0.92) / iw, (targetH * 0.92) / ih);
+    const fw = iw * fgScale;
+    const fh = ih * fgScale;
+    const fx = (targetW - fw) / 2;
+    const fy = (targetH - fh) / 2;
+
+    ctx.save();
+    ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+    ctx.shadowBlur = 38;
+    ctx.shadowOffsetY = 12;
+    ctx.fillStyle = "#000";
+    if (typeof ctx.roundRect === "function") {
+      ctx.beginPath();
+      ctx.roundRect(fx, fy, fw, fh, 18);
+      ctx.fill();
+      ctx.clip();
+    }
+    ctx.drawImage(img, fx, fy, fw, fh);
+    ctx.restore();
+  }
+
+  return await new Promise((resolve) => c.toBlob(resolve, "image/png"));
+}
+
+async function runClientImageAdapt(attachment, act, containerBox) {
+  if (!attachment || !containerBox) return;
+  const targetW = Number(act.width || 1920);
+  const targetH = Number(act.height || 1080);
+  let activeMode = act.fit_mode === "cover" ? "cover" : "blur_backdrop";
+
+  const statusEl = document.createElement("div");
+  statusEl.className = "thinking-line";
+  statusEl.innerHTML = `<span class="spinner"></span><span>Rasm ${targetW}×${targetH} o'lchamiga moslanmoqda...</span>`;
+  containerBox.appendChild(statusEl);
+  scrollToBottom();
+
+  try {
+    const dataUrl =
+      attachment.previewUrl || `data:${attachment.mime_type || "image/png"};base64,${attachment.data}`;
+    const img = new Image();
+    img.src = dataUrl;
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error("Rasmni o'qib bo'lmadi"));
+    });
+
+    const firstBlob = await renderAdaptedCanvasBlob(img, targetW, targetH, activeMode);
+    statusEl.remove();
+    if (!firstBlob) return;
+
+    let currentUrl = URL.createObjectURL(firstBlob);
+    const card = createGeneratedImageCard(currentUrl, `${targetW}×${targetH} rasm`, false);
+    const imgEl = card.querySelector("img");
+    const labelEl = card.querySelector(".svg-render-bar span");
+    const dlLink = card.querySelector('a[download]');
+    const openLink = card.querySelector('a[target="_blank"]');
+    const actionsEl = card.querySelector(".svg-bar-actions");
+
+    if (labelEl) labelEl.textContent = `🖥 ${targetW}×${targetH} (${act.label || "Ekran foni"})`;
+    if (dlLink) dlLink.download = `ai-agent-${targetW}x${targetH}.png`;
+
+    if (actionsEl) {
+      const modeBtn = document.createElement("button");
+      modeBtn.type = "button";
+      modeBtn.className = "copy-btn";
+      modeBtn.textContent = activeMode === "cover" ? "🖼 Xira fonli" : "⛶ To'liq to'ldirish";
+      modeBtn.addEventListener("click", async () => {
+        activeMode = activeMode === "cover" ? "blur_backdrop" : "cover";
+        modeBtn.textContent = activeMode === "cover" ? "🖼 Xira fonli" : "⛶ To'liq to'ldirish";
+        const newBlob = await renderAdaptedCanvasBlob(img, targetW, targetH, activeMode);
+        if (!newBlob) return;
+        const oldUrl = currentUrl;
+        currentUrl = URL.createObjectURL(newBlob);
+        if (imgEl) imgEl.src = currentUrl;
+        if (dlLink) dlLink.href = currentUrl;
+        if (openLink) openLink.href = currentUrl;
+        URL.revokeObjectURL(oldUrl);
+      });
+      actionsEl.prepend(modeBtn);
+    }
+
+    containerBox.appendChild(card);
+    scrollToBottom();
+  } catch (err) {
+    statusEl.textContent = `Rasmni moslashtirishda xato: ${err.message}`;
+  }
+}
+
 function extractImagesFromToolSteps(toolSteps) {
   const list = [];
   const seen = new Set();
@@ -848,6 +974,10 @@ function createToolCard(step) {
       outPre.textContent = "...";
     } else if (status === "ok") {
       badge.textContent = `${durationMs ?? 0} ms`;
+      outPre.textContent = JSON.stringify(output, null, 2);
+    } else if (output?.fallback === "svg") {
+      badge.className = "tool-badge ok";
+      badge.textContent = "SVG zaxira";
       outPre.textContent = JSON.stringify(output, null, 2);
     } else {
       badge.textContent = "Xato";
@@ -1677,7 +1807,7 @@ async function sendMessage(prompt, opts = {}) {
   if (
     rawAttachments.length === 0 &&
     state.activeMode !== "canvas" &&
-    /(?:orqa\s*fon|fonni|fonini|background|shaffof|transparent|oq\s*fon)/i.test(clean)
+    /(?:orqa\s*fon|fonni|fonini|foniga|ekran|noutb|kompyuter|telefon|wallpaper|mosla|o'lcham|razmer|kvadrat|background|shaffof|transparent)/i.test(clean)
   ) {
     for (let idx = state.transcript.length - 1; idx >= Math.max(0, state.transcript.length - 6); idx--) {
       const prev = state.transcript[idx];
@@ -1824,12 +1954,13 @@ async function sendMessage(prompt, opts = {}) {
           if (rendered) slot.contentBox.appendChild(rendered);
           renderMissingGeneratedImages(slot.contentBox, payload.images, replyText);
           for (const act of payload.client_actions || []) {
+            const targetIdx = Math.max(0, Number(act?.image_index || 1) - 1);
+            const att = effectiveImageContext[targetIdx] || effectiveImageContext[0];
+            if (!att) continue;
             if (act?.type === "remove_bg") {
-              const targetIdx = Math.max(0, Number(act.image_index || 1) - 1);
-              const att = effectiveImageContext[targetIdx] || effectiveImageContext[0];
-              if (att) {
-                runClientBackgroundRemoval(att, slot.contentBox);
-              }
+              runClientBackgroundRemoval(att, slot.contentBox);
+            } else if (act?.type === "adapt_image") {
+              runClientImageAdapt(att, act, slot.contentBox);
             }
           }
           renderSourcesRow(slot.bubble, payload.sources);
