@@ -262,6 +262,48 @@ class AgentEngineTestCase(unittest.TestCase):
             self.assertTrue(res["images"][0]["url"].startswith("/api/images/img_"))
             self.assertTrue(res["images"][0]["url"].endswith(".png"))
 
+    def test_remove_image_background_in_run_turn_server_and_client_action(self) -> None:
+        settings = AppSettings(public_chat_mode=True)
+        self.assertIn("remove_image_background", build_system_prompt(settings))
+
+        class FakeBgProvider(FakeToolProvider):
+            def build_messages(self, history, user_prompt, attachments=None):
+                msgs = list(history)
+                msgs.append({"role": "user", "text": user_prompt, "attachments": attachments or []})
+                return msgs
+
+            def generate(self, messages, *, system_prompt, tools):
+                self._step += 1
+                if self._step == 1:
+                    return ProviderTurn(
+                        text="",
+                        tool_calls=[ToolCallRequest(id="call_bg", name="remove_image_background", arguments={"image_index": 1})],
+                        raw_message={"role": "assistant", "tool_call": "remove_image_background"},
+                    )
+                return ProviderTurn(text="Tayyor!", tool_calls=[], raw_message={"role": "assistant", "text": "Tayyor!"})
+
+        tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        att = [{"kind": "image", "name": "test.png", "mime_type": "image/png", "data": tiny_png_b64}]
+        fake_out = b"\x89PNG\r\n\x1a\n" + b"r" * 300
+
+        with tempfile.TemporaryDirectory() as tmp:
+            s = AppSettings(sandbox_dir=Path(tmp), data_dir=Path(tmp))
+            with patch("app.tools._remove_bg_hf_space", return_value=(fake_out, ".png")):
+                res_srv = AgentEngine(s, provider=FakeBgProvider()).run_turn(
+                    "Orqa fonni olib tashla",
+                    attachments=att,
+                )
+            self.assertEqual(len(res_srv["images"]), 1)
+            self.assertTrue(res_srv["images"][0]["transparent"])
+            self.assertEqual(res_srv["client_actions"], [])
+
+            with patch("app.tools._remove_bg_hf_space", side_effect=RuntimeError("offline")):
+                res_cli = AgentEngine(s, provider=FakeBgProvider()).run_turn(
+                    "Orqa fonni olib tashla",
+                    attachments=att,
+                )
+            self.assertEqual(res_cli["client_actions"], [{"type": "remove_bg", "image_index": 1}])
+
 
 if __name__ == "__main__":
     unittest.main()

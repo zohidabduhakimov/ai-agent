@@ -14,6 +14,7 @@ from app.tools import (
     get_current_datetime,
     list_sandbox_files,
     read_sandbox_file,
+    remove_image_background,
     run_python,
     web_search,
     write_sandbox_file,
@@ -158,6 +159,30 @@ class ToolsTestCase(unittest.TestCase):
             self.assertFalse(fb_res["ok"])
             self.assertEqual(fb_res["fallback"], "svg")
             self.assertIn("robot", fb_res["note"].lower())
+
+    def test_remove_image_background_server_and_client_fallback(self) -> None:
+        import base64
+        fake_png = b"\x89PNG\r\n\x1a\n" + b"p" * 300
+        b64_png = base64.b64encode(fake_png).decode("ascii")
+        uploaded = [{"kind": "image", "name": "avatar.png", "mime_type": "image/png", "data": b64_png}]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            images_dir = Path(tmp) / "generated_images"
+            missing = remove_image_background(1, uploaded_images=[], images_dir=images_dir)
+            self.assertFalse(missing["ok"])
+
+            with patch("app.tools._remove_bg_hf_space", return_value=(fake_png, ".png")):
+                ok_res = remove_image_background(1, uploaded_images=uploaded, images_dir=images_dir)
+            self.assertTrue(ok_res["ok"])
+            self.assertTrue(ok_res["transparent"])
+            self.assertTrue(ok_res["image_url"].startswith("/api/images/img_"))
+            self.assertTrue(ok_res["image_url"].endswith(".png"))
+
+            with patch("app.tools._remove_bg_hf_space", side_effect=RuntimeError("busy")):
+                cli_res = remove_image_background(1, uploaded_images=uploaded, images_dir=images_dir)
+            self.assertTrue(cli_res["ok"])
+            self.assertEqual(cli_res["client_action"], "remove_bg")
+            self.assertEqual(cli_res["image_index"], 1)
 
 
 if __name__ == "__main__":

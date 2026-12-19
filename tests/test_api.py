@@ -257,7 +257,10 @@ class ApiAuthSecurityTestCase(unittest.TestCase):
                 with urllib.request.urlopen(f"{base_url}/api/tools", timeout=5) as resp:
                     tools_data = json.loads(resp.read().decode("utf-8"))
                 tool_names = {t["name"] for t in tools_data["tools"]}
-                self.assertEqual(tool_names, {"calculate", "get_current_datetime", "web_search", "generate_image"})
+                self.assertEqual(
+                    tool_names,
+                    {"calculate", "get_current_datetime", "web_search", "generate_image", "remove_image_background"},
+                )
                 self.assertNotIn("run_python", tool_names)
 
                 with urllib.request.urlopen(f"{base_url}/api/sessions", timeout=5) as resp:
@@ -286,6 +289,7 @@ class ApiAuthSecurityTestCase(unittest.TestCase):
                     self.assertIn("144", chat_res)
                     self.assertIn('"sources"', chat_res)
                     self.assertIn('"images"', chat_res)
+                    self.assertIn('"client_actions"', chat_res)
 
                 img_dir = settings.generated_images_dir
                 img_dir.mkdir(parents=True, exist_ok=True)

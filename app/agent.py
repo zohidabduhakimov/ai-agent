@@ -6,7 +6,7 @@ from typing import Any, Callable, Protocol
 from app.config import AppSettings
 from app.providers import LLMProvider, ToolCallRequest, build_provider, normalize_attachments
 from app.storage import AgentSession, SQLiteSessionStore
-from app.tools import ToolRegistry
+from app.tools import ToolRegistry, remove_image_background
 
 TONE_INSTRUCTIONS: dict[str, str] = {
     "balanced": "Tabiiy, aniq va muvozanatli uslubda javob ber.",
@@ -38,7 +38,8 @@ MODE_INSTRUCTIONS: dict[str, str] = {
         "3. MUHIM: Foydalanuvchi o'zi aniq 'robot' deb so'ramaguncha ASLO robot, kiborg yoki AI qiyofasini chizma!\n"
         "4. Agar `generate_image` `ok: true` va `image_url` qaytarsa, javobda `![Rasm](/api/images/...)` ko'rsat va qisqa izoh ber. "
         "Agar rastr serverlar band bo'lib `fallback: 'svg'` qaytsa, aynan so'ralgan mavzuda (robot emas!) gradientli, silliq va chiroyli "
-        "mustaqil `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 500\">...</svg>` yaratib bitta ```svg ... ``` kod blokida qaytar."
+        "mustaqil `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 500\">...</svg>` yaratib bitta ```svg ... ``` kod blokida qaytar.\n"
+        "5. Agar foydalanuvchi rasm biriktirib orqa fonini olib tashlashni so'rasa, `remove_image_background` vositasini chaqir."
     ),
     "canvas": (
         "FAOL REJIM — CANVAS (KOD / WEB / HUJJAT STUDIO): Foydalanuvchi so'ragan kod, veb-sahifa (HTML/CSS/JS) "
@@ -71,6 +72,7 @@ def build_system_prompt(
             "- `calculate`: Matematik ifodalar va formulalarni aniq hisoblash uchun.\n"
             "- `web_search`: Internetdan dolzarb ma'lumotlarni qidirish uchun.\n"
             "- `generate_image`: Foydalanuvchi aniq mavzudagi rasm so'raganda rasm yaratish uchun.\n"
+            "- `remove_image_background`: Foydalanuvchi yuborgan rasmning orqa fonini olib tashlab shaffof PNG qilish uchun.\n"
             "- `get_current_datetime`: Joriy sana va vaqtni bilish uchun."
         )
     else:
@@ -78,6 +80,7 @@ def build_system_prompt(
             "- `calculate`: Matematik ifodalar va formulalarni aniq hisoblash uchun.\n"
             "- `web_search`: Internetdan dolzarb ma'lumotlarni qidirish uchun.\n"
             "- `generate_image`: Foydalanuvchi aniq mavzudagi rasm so'raganda rasm yaratish uchun.\n"
+            "- `remove_image_background`: Foydalanuvchi yuborgan rasmning orqa fonini olib tashlab shaffof PNG qilish uchun.\n"
             "- `run_python`: Murakkab hisob-kitoblar, ma'lumotlarni tahlil qilish, algoritmlar va sandbox fayllar yaratish uchun Python kodini ishga tushirish.\n"
             "- `get_current_datetime`: Joriy sana va vaqtni bilish uchun.\n"
             "- `list_sandbox_files`, `read_sandbox_file`, `write_sandbox_file`: Sandbox ishchi papkasidagi fayllar bilan ishlash uchun."
@@ -98,7 +101,8 @@ def build_system_prompt(
             "1. Aniq hisob-kitob, joriy sana yoki internet ma'lumoti kerak bo'lsa, taxmin qilma — mavjud vositalardan foydalanib tekshir.\n"
             "2. Agar kod ishga tushirish vositasi xato qaytarsa, xatoni tuzatib qayta urinib ko'r.\n"
             "3. Yakuniy javobni tushunarli, tartibli va foydalanuvchiga qulay shaklda ber.\n"
-            "4. Rasm yaratish so'ralganda mavzu aniq bo'lsa `generate_image` dan foydalan; agar faqat 'rasm yarat' deb mavzu aytilmasa, avval qanday rasm kerakligini so'ra va hech qachon o'zingcha robot chizma."
+            "4. Rasm yaratish so'ralganda mavzu aniq bo'lsa `generate_image` dan foydalan; agar faqat 'rasm yarat' deb mavzu aytilmasa, avval qanday rasm kerakligini so'ra va hech qachon o'zingcha robot chizma.\n"
+            "5. Agar foydalanuvchi rasm biriktirib uning orqa fonini olib tashlash / yo'q qilish / shaffof qilishni so'rasa, 'imkoniyatim yo'q' dema — darhol `remove_image_background` vositasini chaqir."
         ),
     ]
     if mode_rule:
@@ -232,8 +236,17 @@ class AgentEngine:
         tool_steps: list[dict[str, Any]] = []
         search_sources: list[dict[str, str]] = []
         seen_urls: set[str] = set()
-        generated_images: list[dict[str, str]] = []
+        generated_images: list[dict[str, Any]] = []
         seen_images: set[str] = set()
+        client_actions: list[dict[str, Any]] = []
+        image_attachments = [att for att in clean_attachments if att.get("kind") == "image"]
+        extra_handlers = {
+            "remove_image_background": lambda image_index=1: remove_image_background(
+                image_index=image_index,
+                uploaded_images=image_attachments,
+                images_dir=self.registry.images_dir,
+            )
+        }
         usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         final_text = ""
 
@@ -263,7 +276,7 @@ class AgentEngine:
                     "arguments": call.arguments,
                 })
                 started = time.perf_counter()
-                output = self.registry.execute(call.name, call.arguments)
+                output = self.registry.execute(call.name, call.arguments, extra_handlers=extra_handlers)
                 duration_ms = round((time.perf_counter() - started) * 1000, 1)
 
                 if call.name == "web_search" and output.get("ok"):
@@ -276,14 +289,20 @@ class AgentEngine:
                                 "url": url,
                             })
 
-                if call.name == "generate_image" and output.get("ok"):
+                if call.name in {"generate_image", "remove_image_background"} and output.get("ok"):
                     image_url = str(output.get("image_url", ""))
                     if image_url and image_url not in seen_images:
                         seen_images.add(image_url)
                         generated_images.append({
                             "url": image_url,
-                            "prompt": str(output.get("prompt_used", "")),
+                            "prompt": str(output.get("prompt_used", "Orqa fonsiz rasm")),
                             "provider": str(output.get("provider", "")),
+                            "transparent": bool(output.get("transparent", False)),
+                        })
+                    elif output.get("client_action"):
+                        client_actions.append({
+                            "type": str(output["client_action"]),
+                            "image_index": int(output.get("image_index", 1)),
                         })
 
                 step_record = {
@@ -329,6 +348,7 @@ class AgentEngine:
             "tool_steps": tool_steps,
             "sources": search_sources,
             "images": generated_images,
+            "client_actions": client_actions,
             "elapsed_ms": elapsed_ms,
             "usage": usage_totals,
         }

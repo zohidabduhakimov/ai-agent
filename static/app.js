@@ -378,7 +378,8 @@ function renderMarkdownSafe(rawText) {
             ? lines[0].trim().match(/^!\[([^\]]*)\]\((\/api\/images\/img_[0-9a-f]{16,32}\.(?:png|jpe?g|webp))\)$/i)
             : null;
         if (imgMatch) {
-          container.appendChild(createGeneratedImageCard(imgMatch[2], imgMatch[1] || "Yaratilgan rasm"));
+          const isTransparent = /\.png$/i.test(imgMatch[2]) && /fon|shaffof|transparent/i.test(imgMatch[1]);
+          container.appendChild(createGeneratedImageCard(imgMatch[2], imgMatch[1] || "Yaratilgan rasm", isTransparent));
           continue;
         }
         const tableEl = parseTableBlock(lines);
@@ -534,17 +535,22 @@ function createSvgVisualCard(svgText) {
 }
 
 function isSafeGeneratedImageUrl(url) {
-  return /^\/api\/images\/img_[0-9a-f]{16,32}\.(?:png|jpe?g|webp)$/i.test(String(url || "").trim());
+  const clean = String(url || "").trim();
+  return (
+    /^\/api\/images\/img_[0-9a-f]{16,32}\.(?:png|jpe?g|webp)$/i.test(clean) ||
+    clean.startsWith("blob:http://") ||
+    clean.startsWith("blob:https://")
+  );
 }
 
-function createGeneratedImageCard(imageUrl, altText = "Yaratilgan rasm") {
+function createGeneratedImageCard(imageUrl, altText = "Yaratilgan rasm", isTransparent = false) {
   const safeUrl = isSafeGeneratedImageUrl(imageUrl) ? String(imageUrl).trim() : "";
   const card = document.createElement("div");
   card.className = "svg-render-card generated-image-card";
   if (!safeUrl) return card;
 
   const stage = document.createElement("div");
-  stage.className = "svg-render-stage";
+  stage.className = "svg-render-stage" + (isTransparent ? " transparent-bg" : "");
   const img = document.createElement("img");
   img.src = safeUrl;
   img.alt = altText || "Yaratilgan rasm";
@@ -554,12 +560,14 @@ function createGeneratedImageCard(imageUrl, altText = "Yaratilgan rasm") {
   const bar = document.createElement("div");
   bar.className = "svg-render-bar";
   const label = document.createElement("span");
-  label.textContent = "🖼 Yaratilgan rasm";
+  label.textContent = isTransparent ? "✂ Orqa fonsiz rasm (PNG)" : "🖼 Yaratilgan rasm";
 
   const actions = document.createElement("div");
   actions.className = "svg-bar-actions";
 
-  const fileName = safeUrl.split("/").pop() || "ai-agent-rasm.jpg";
+  const fileName = safeUrl.startsWith("blob:")
+    ? "ai-agent-fonsiz.png"
+    : safeUrl.split("/").pop() || "ai-agent-rasm.jpg";
   const dlLink = document.createElement("a");
   dlLink.className = "copy-btn";
   dlLink.href = safeUrl;
@@ -579,15 +587,141 @@ function createGeneratedImageCard(imageUrl, altText = "Yaratilgan rasm") {
   return card;
 }
 
+async function removeUniformBgCanvas(dataUrl) {
+  const img = new Image();
+  img.src = dataUrl;
+  await new Promise((resolve, reject) => {
+    img.onload = resolve;
+    img.onerror = () => reject(new Error("Rasmni yuklab bo'lmadi"));
+  });
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  ctx.drawImage(img, 0, 0);
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const d = imgData.data;
+
+  // Sample 4 corners to detect edge background color
+  const corners = [0, (w - 1) * 4, (h - 1) * w * 4, (w * h - 1) * 4];
+  let rSum = 0, gSum = 0, bSum = 0;
+  for (const idx of corners) {
+    rSum += d[idx];
+    gSum += d[idx + 1];
+    bSum += d[idx + 2];
+  }
+  const bgR = rSum / 4, bgG = gSum / 4, bgB = bSum / 4;
+  const visited = new Uint8Array(w * h);
+  const queue = new Int32Array(w * h);
+  let head = 0, tail = 0;
+
+  const isBg = (pIdx) => {
+    const o = pIdx * 4;
+    if (d[o + 3] < 20) return true;
+    const dr = d[o] - bgR, dg = d[o + 1] - bgG, db = d[o + 2] - bgB;
+    return Math.sqrt(dr * dr + dg * dg + db * db) < 48;
+  };
+
+  for (let x = 0; x < w; x++) {
+    for (const y of [0, h - 1]) {
+      const p = y * w + x;
+      if (!visited[p] && isBg(p)) {
+        visited[p] = 1;
+        queue[tail++] = p;
+      }
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (const x of [0, w - 1]) {
+      const p = y * w + x;
+      if (!visited[p] && isBg(p)) {
+        visited[p] = 1;
+        queue[tail++] = p;
+      }
+    }
+  }
+
+  while (head < tail) {
+    const p = queue[head++];
+    d[p * 4 + 3] = 0;
+    const x = p % w;
+    const y = (p - x) / w;
+    const neighbors = [];
+    if (x > 0) neighbors.push(p - 1);
+    if (x + 1 < w) neighbors.push(p + 1);
+    if (y > 0) neighbors.push(p - w);
+    if (y + 1 < h) neighbors.push(p + w);
+    for (const nb of neighbors) {
+      if (!visited[nb] && isBg(nb)) {
+        visited[nb] = 1;
+        queue[tail++] = nb;
+      }
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+  return await new Promise((resolve) => c.toBlob(resolve, "image/png"));
+}
+
+async function runClientBackgroundRemoval(attachment, containerBox) {
+  if (!attachment || !containerBox) return;
+  const statusEl = document.createElement("div");
+  statusEl.className = "thinking-line";
+  statusEl.innerHTML = '<span class="spinner"></span><span>Orqa fon tozalanmoqda...</span>';
+  containerBox.appendChild(statusEl);
+  scrollToBottom();
+
+  try {
+    const dataUrl =
+      attachment.previewUrl || `data:${attachment.mime_type || "image/png"};base64,${attachment.data}`;
+    const srcRes = await fetch(dataUrl);
+    const srcBlob = await srcRes.blob();
+    let outBlob = null;
+
+    try {
+      const mod = await import("https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.5.5/+esm");
+      const removeBgFn = mod.removeBackground || mod.default;
+      if (typeof removeBgFn === "function") {
+        outBlob = await removeBgFn(srcBlob);
+      }
+    } catch {
+      outBlob = null;
+    }
+
+    if (!outBlob) {
+      outBlob = await removeUniformBgCanvas(dataUrl);
+    }
+
+    statusEl.remove();
+    if (outBlob) {
+      const blobUrl = URL.createObjectURL(outBlob);
+      containerBox.appendChild(createGeneratedImageCard(blobUrl, "Orqa fonsiz rasm", true));
+      scrollToBottom();
+    }
+  } catch (err) {
+    statusEl.textContent = `Orqa fonni olib tashlashda xato: ${err.message}`;
+  }
+}
+
 function extractImagesFromToolSteps(toolSteps) {
   const list = [];
   const seen = new Set();
   for (const step of toolSteps || []) {
-    if (step?.name === "generate_image" && step?.output?.ok && isSafeGeneratedImageUrl(step.output.image_url)) {
+    if (
+      (step?.name === "generate_image" || step?.name === "remove_image_background") &&
+      step?.output?.ok &&
+      isSafeGeneratedImageUrl(step.output.image_url)
+    ) {
       const url = step.output.image_url;
       if (!seen.has(url)) {
         seen.add(url);
-        list.push({ url, prompt: step.output.prompt_used || "Yaratilgan rasm" });
+        list.push({
+          url,
+          prompt: step.output.prompt_used || "Orqa fonsiz rasm",
+          transparent: Boolean(step.output.transparent),
+        });
       }
     }
   }
@@ -617,7 +751,9 @@ function renderMissingGeneratedImages(container, imagesList, replyText) {
     const url = String(item?.url || "");
     if (!isSafeGeneratedImageUrl(url)) continue;
     if (raw.includes(url)) continue;
-    container.appendChild(createGeneratedImageCard(url, item?.prompt || "Yaratilgan rasm"));
+    container.appendChild(
+      createGeneratedImageCard(url, item?.prompt || "Yaratilgan rasm", Boolean(item?.transparent))
+    );
   }
 }
 
@@ -1236,12 +1372,31 @@ function setStreamingUI(streaming) {
 
 async function sendMessage(prompt, opts = {}) {
   const clean = String(prompt || "").trim();
-  const attachmentsToSend =
+  const rawAttachments =
     opts.attachmentsOverride !== undefined
       ? opts.attachmentsOverride
       : [...state.pendingAttachments];
 
-  if ((!clean && attachmentsToSend.length === 0) || state.isBusy) return;
+  if ((!clean && rawAttachments.length === 0) || state.isBusy) return;
+
+  // If user asks in a follow-up turn to remove background without re-uploading, reuse the latest attached image
+  let effectiveImageContext = rawAttachments.filter((a) => a.kind === "image");
+  let attachmentsForApi = rawAttachments;
+  if (
+    rawAttachments.length === 0 &&
+    state.activeMode !== "canvas" &&
+    /(?:orqa\s*fon|fonni|fonini|background|shaffof|transparent|oq\s*fon)/i.test(clean)
+  ) {
+    for (let idx = state.transcript.length - 1; idx >= Math.max(0, state.transcript.length - 6); idx--) {
+      const prev = state.transcript[idx];
+      const prevImgs = (prev?.attachments || []).filter((a) => a.kind === "image");
+      if (prevImgs.length) {
+        attachmentsForApi = prevImgs;
+        effectiveImageContext = prevImgs;
+        break;
+      }
+    }
+  }
 
   let truncateTo = opts.truncateTo ?? state.editTruncateTo;
   state.editTruncateTo = null;
@@ -1258,7 +1413,7 @@ async function sendMessage(prompt, opts = {}) {
     renderAttachmentTray();
   }
 
-  const userIndex = appendUserMessage(clean, attachmentsToSend, true);
+  const userIndex = appendUserMessage(clean, rawAttachments, true);
   const slot = createAssistantMessageSlot(null, userIndex);
 
   const thinkingDiv = document.createElement("div");
@@ -1270,7 +1425,7 @@ async function sendMessage(prompt, opts = {}) {
   const controller = new AbortController();
   state.abortController = controller;
 
-  const payloadAttachments = attachmentsToSend.map((att) =>
+  const payloadAttachments = attachmentsForApi.map((att) =>
     att.kind === "image"
       ? { kind: "image", name: att.name, mime_type: att.mime_type, data: att.data }
       : { kind: "text", name: att.name, text: att.text }
@@ -1364,6 +1519,15 @@ async function sendMessage(prompt, opts = {}) {
           const rendered = renderMarkdownSafe(replyText);
           if (rendered) slot.contentBox.appendChild(rendered);
           renderMissingGeneratedImages(slot.contentBox, payload.images, replyText);
+          for (const act of payload.client_actions || []) {
+            if (act?.type === "remove_bg") {
+              const targetIdx = Math.max(0, Number(act.image_index || 1) - 1);
+              const att = effectiveImageContext[targetIdx] || effectiveImageContext[0];
+              if (att) {
+                runClientBackgroundRemoval(att, slot.contentBox);
+              }
+            }
+          }
           renderSourcesRow(slot.bubble, payload.sources);
           buildAssistantFooter(
             slot.bubble,
@@ -1625,6 +1789,17 @@ document.querySelectorAll("#plusMenu .plus-item[data-action]").forEach((btn) => 
     closePlusMenu();
     if (action === "upload") {
       el.fileInput.click();
+    } else if (action === "remove-bg") {
+      const hasImg = state.pendingAttachments.some((a) => a.kind === "image");
+      if (hasImg) {
+        sendMessage("Ushbu rasmning orqa fonini olib tashla");
+      } else {
+        if (!el.promptInput.value.trim()) {
+          el.promptInput.value = "Ushbu rasmning orqa fonini olib tashla";
+          el.promptInput.dispatchEvent(new Event("input"));
+        }
+        el.fileInput.click();
+      }
     } else if (action === "open-canvas") {
       openCanvasWith(state.canvas.language, state.canvas.content, false);
     } else if (action === "voice") {

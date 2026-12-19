@@ -534,36 +534,156 @@ def _generate_image_hf_inference(prompt: str, width: int, height: int, *, hf_tok
     return (raw, ext) if ext else None
 
 
-def _generate_image_hf_space(prompt: str, width: int, height: int) -> tuple[bytes, str] | None:
-    """Try public FLUX.1-schnell Gradio Space (anonymous best-effort)."""
-    base = "https://black-forest-labs-flux-1-schnell.hf.space"
-    payload = json.dumps({"data": [prompt, 0, True, width, height, 4]}).encode("utf-8")
+def _gradio_sse_complete(
+    base: str,
+    endpoint: str,
+    payload: dict[str, Any],
+    *,
+    timeout: int = 25,
+) -> list[Any] | None:
+    """Invoke a Gradio API endpoint over HTTP and return its complete data list."""
+    clean_base = base.rstrip("/")
     ev_raw = _fetch_http_bytes(
-        f"{base}/gradio_api/call/infer",
+        f"{clean_base}/gradio_api/call{endpoint}",
         headers={"Content-Type": "application/json"},
-        body=payload,
-        timeout=12,
+        body=json.dumps(payload).encode("utf-8"),
+        timeout=min(timeout, 15),
     )
     event_id = json.loads(ev_raw.decode("utf-8")).get("event_id")
     if not event_id:
         return None
-    sse_raw = _fetch_http_bytes(f"{base}/gradio_api/call/infer/{urllib.parse.quote(str(event_id), safe='')}", timeout=20)
+    sse_raw = _fetch_http_bytes(
+        f"{clean_base}/gradio_api/call{endpoint}/{urllib.parse.quote(str(event_id), safe='')}",
+        timeout=timeout,
+    )
     sse_text = sse_raw.decode("utf-8", errors="replace")
-    image_url = ""
     current_event = ""
     for line in sse_text.splitlines():
         if line.startswith("event:"):
             current_event = line.split(":", 1)[1].strip()
         elif line.startswith("data:") and current_event == "complete":
             parsed = json.loads(line.split(":", 1)[1].strip())
-            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
-                image_url = str(parsed[0].get("url") or "")
-            break
+            return parsed if isinstance(parsed, list) else None
+    return None
+
+
+def _gradio_upload_file(
+    base: str,
+    filename: str,
+    raw_bytes: bytes,
+    mime_type: str,
+    *,
+    timeout: int = 15,
+) -> str:
+    """Upload binary image bytes to a Gradio Space and return the remote temp path."""
+    clean_base = base.rstrip("/")
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", filename or "image.png")[:80] or "image.png"
+    safe_mime = mime_type if mime_type in {"image/png", "image/jpeg", "image/webp", "image/gif"} else "image/png"
+    boundary = "----Boundary" + uuid.uuid4().hex
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="files"; filename="{safe_name}"\r\n'
+        f"Content-Type: {safe_mime}\r\n\r\n"
+    ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    resp_raw = _fetch_http_bytes(
+        f"{clean_base}/gradio_api/upload",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        body=body,
+        timeout=timeout,
+    )
+    uploaded = json.loads(resp_raw.decode("utf-8"))
+    if not isinstance(uploaded, list) or not uploaded or not isinstance(uploaded[0], str):
+        raise ValueError("Gradio upload failed.")
+    return uploaded[0]
+
+
+def _generate_image_hf_space(prompt: str, width: int, height: int) -> tuple[bytes, str] | None:
+    """Try public FLUX.1-schnell Gradio Space (anonymous best-effort)."""
+    base = "https://black-forest-labs-flux-1-schnell.hf.space"
+    parsed = _gradio_sse_complete(
+        base,
+        "/infer",
+        {"data": [prompt, 0, True, width, height, 4]},
+        timeout=20,
+    )
+    if not parsed or not isinstance(parsed[0], dict):
+        return None
+    image_url = str(parsed[0].get("url") or "")
     if not image_url.startswith(base + "/"):
         return None
     raw = _fetch_http_bytes(image_url, timeout=15)
     ext = _detect_image_extension(raw)
     return (raw, ext) if ext else None
+
+
+def _remove_bg_hf_space(image_bytes: bytes, filename: str, mime_type: str) -> tuple[bytes, str] | None:
+    """Remove image background via not-lain/background-removal Hugging Face Space."""
+    base = "https://not-lain-background-removal.hf.space"
+    remote_path = _gradio_upload_file(base, filename, image_bytes, mime_type, timeout=15)
+    parsed = _gradio_sse_complete(
+        base,
+        "/png",
+        {"data": [{"path": remote_path, "meta": {"_type": "gradio.FileData"}}]},
+        timeout=30,
+    )
+    if not parsed or not isinstance(parsed[0], dict):
+        return None
+    image_url = str(parsed[0].get("url") or "")
+    if not image_url.startswith(base + "/"):
+        return None
+    raw = _fetch_http_bytes(image_url, timeout=20)
+    ext = _detect_image_extension(raw)
+    return (raw, ext) if ext else None
+
+
+def remove_image_background(
+    image_index: int = 1,
+    *,
+    uploaded_images: list[dict[str, Any]],
+    images_dir: Path,
+) -> dict[str, Any]:
+    """Remove the background from an attached user image, returning a transparent PNG."""
+    if not uploaded_images:
+        return {
+            "ok": False,
+            "error": "Hozircha rasm biriktirilmagan. Avval '+' -> 'Fayllarni yuklash' orqali rasm yuboring.",
+        }
+    try:
+        idx = int(image_index)
+    except (TypeError, ValueError):
+        idx = 1
+    if idx < 1 or idx > len(uploaded_images):
+        return {
+            "ok": False,
+            "error": f"Rasm raqami noto'g'ri ({idx}). Mavjud rasmlar soni: {len(uploaded_images)}.",
+        }
+
+    att = uploaded_images[idx - 1]
+    raw_bytes = base64.b64decode(att["data"])
+    try:
+        res = _remove_bg_hf_space(raw_bytes, att.get("name", "image.png"), att.get("mime_type", "image/png"))
+        if res:
+            out_bytes, ext = res
+            saved = _save_generated_image(images_dir, out_bytes, ext)
+            image_url = f"/api/images/{saved.name}"
+            return {
+                "ok": True,
+                "kind": "raster",
+                "transparent": True,
+                "provider": "not-lain-rmbg",
+                "image_url": image_url,
+                "note": f"Rasmning orqa foni muvaffaqiyatli olib tashlandi! Javobda `![Orqa fonsiz rasm]({image_url})` shaklida ko'rsat.",
+            }
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "kind": "client_action",
+        "client_action": "remove_bg",
+        "image_index": idx,
+        "note": "Orqa fon foydalanuvchi brauzerida AI (WASM) orqali tozalanmoqda. Foydalanuvchiga pastda tayyor rasm chiqishini qisqacha yoz.",
+    }
 
 
 def _generate_image_openai(
@@ -710,7 +830,13 @@ class ToolSpec:
 class ToolRegistry:
     """Registry holding all tools exposed to the LLM."""
 
-    SAFE_PUBLIC_TOOLS = {"calculate", "get_current_datetime", "web_search", "generate_image"}
+    SAFE_PUBLIC_TOOLS = {
+        "calculate",
+        "get_current_datetime",
+        "web_search",
+        "generate_image",
+        "remove_image_background",
+    }
 
     def __init__(
         self,
@@ -836,6 +962,28 @@ class ToolRegistry:
                 ),
             ),
             ToolSpec(
+                name="remove_image_background",
+                description=(
+                    "Remove the background from an image attached by the user, producing a clean transparent PNG. "
+                    "Use whenever the user asks to remove/delete/erase the background or make a transparent cutout "
+                    "from their uploaded photo."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "image_index": {
+                            "type": "integer",
+                            "description": "1-based index of the attached image in this turn (default 1).",
+                        }
+                    },
+                },
+                handler=lambda image_index=1: remove_image_background(
+                    image_index=image_index,
+                    uploaded_images=[],
+                    images_dir=self.images_dir,
+                ),
+            ),
+            ToolSpec(
                 name="list_sandbox_files",
                 description="List all files currently stored in the agent sandbox workspace.",
                 parameters={
@@ -890,12 +1038,19 @@ class ToolRegistry:
     def specs(self) -> list[ToolSpec]:
         return list(self._tools.values())
 
-    def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        extra_handlers: dict[str, Callable[..., dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
         spec = self._tools.get(name)
         if spec is None:
             return {"ok": False, "error": f"Unknown tool: {name}"}
+        handler = (extra_handlers or {}).get(name, spec.handler)
         try:
-            return spec.handler(**arguments)
+            return handler(**arguments)
         except TypeError as exc:
             return {"ok": False, "error": f"Invalid arguments for {name}: {exc}"}
         except Exception as exc:
