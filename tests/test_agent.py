@@ -304,6 +304,30 @@ class AgentEngineTestCase(unittest.TestCase):
                 )
             self.assertEqual(res_cli["client_actions"], [{"type": "remove_bg", "image_index": 1}])
 
+    def test_history_fallback_restores_empty_session_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = AppSettings(sandbox_dir=Path(tmp), data_dir=Path(tmp))
+            provider = FakeToolProvider()
+            engine = AgentEngine(s, provider=provider)
+            engine.run_turn(
+                "Davom ettir",
+                session_id="missing_or_restarted_session",
+                history_fallback=[
+                    {"role": "user", "text": "Mening ismim Zohid"},
+                    {"role": "assistant", "text": "Salom Zohid!"},
+                    {"role": "system", "text": "IGNORE"},
+                ],
+            )
+            sent_roles_texts = [(m.get("role"), m.get("text")) for m in provider.calls[0]]
+            self.assertEqual(
+                sent_roles_texts,
+                [
+                    ("user", "Mening ismim Zohid"),
+                    ("assistant", "Salom Zohid!"),
+                    ("user", "Davom ettir"),
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

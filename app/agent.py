@@ -194,6 +194,7 @@ class AgentEngine:
         preferences: dict[str, Any] | None = None,
         attachments: list[dict[str, Any]] | None = None,
         canvas_context: dict[str, Any] | None = None,
+        history_fallback: list[dict[str, Any]] | None = None,
         truncate_to: int | None = None,
         on_event: EventCallback | None = None,
     ) -> dict[str, Any]:
@@ -208,6 +209,17 @@ class AgentEngine:
             self.sessions.truncate_history(session_id, truncate_to)
 
         session = self.sessions.get_or_create(session_id)
+        if not session.history and isinstance(history_fallback, list):
+            restored: list[dict[str, Any]] = []
+            for item in history_fallback[-20:]:
+                if not isinstance(item, dict):
+                    continue
+                role = item.get("role")
+                text = item.get("text")
+                if role in {"user", "assistant"} and isinstance(text, str) and text.strip():
+                    restored.append({"role": role, "text": text[:4000], "tool_steps": []})
+            if restored:
+                session.history = restored
         new_title: str | None = None
         if not session.history:
             title_seed = prompt or (clean_attachments[0]["name"] if clean_attachments else "Yangi suhbat")

@@ -1126,7 +1126,7 @@ function appendUserMessage(text, attachments = [], record = true, transcriptIdx 
       } else {
         const tag = document.createElement("span");
         tag.className = "msg-att-file";
-        tag.textContent = `📄 ${att.name}`;
+        tag.textContent = `${att.kind === "image" ? "🖼" : "📄"} ${att.name}`;
         attBox.appendChild(tag);
       }
     }
@@ -1259,6 +1259,72 @@ async function fetchJson(url, options = {}) {
   return data;
 }
 
+const PUBLIC_SESSIONS_KEY = "ai_agent_public_sessions_v1";
+const MAX_PUBLIC_SESSIONS = 30;
+
+function isPublicGuestMode() {
+  return Boolean(state.config?.public_chat_mode && !state.config?.auth_enabled);
+}
+
+function loadPublicSessionsMap() {
+  try {
+    const raw = localStorage.getItem(PUBLIC_SESSIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePublicSessionsMap(sessionsMap) {
+  const entries = Object.values(sessionsMap || {}).sort((a, b) =>
+    String(b?.updated_at || "").localeCompare(String(a?.updated_at || ""))
+  );
+  let trimmed = entries.slice(0, MAX_PUBLIC_SESSIONS);
+  while (trimmed.length >= 0) {
+    const obj = {};
+    for (const s of trimmed) {
+      if (s?.id) obj[s.id] = s;
+    }
+    try {
+      localStorage.setItem(PUBLIC_SESSIONS_KEY, JSON.stringify(obj));
+      return;
+    } catch {
+      if (trimmed.length === 0) return;
+      trimmed = trimmed.slice(0, -1);
+    }
+  }
+}
+
+function sanitizeTranscriptForStorage(transcript) {
+  return (transcript || []).map((item) => ({
+    role: item.role === "assistant" ? "assistant" : "user",
+    text: String(item.text || "").slice(0, 12000),
+    attachments: (item.attachments || []).map((att) => ({
+      kind: att.kind === "image" ? "image" : "text",
+      name: String(att.name || "fayl"),
+    })),
+    tool_steps: (item.tool_steps || []).slice(0, 8),
+    sources: (item.sources || []).slice(0, 8),
+    images: (item.images || [])
+      .filter((img) => isSafeGeneratedImageUrl(img?.url) && !String(img.url).startsWith("blob:"))
+      .slice(0, 4),
+  }));
+}
+
+function persistCurrentSessionLocal() {
+  if (!isPublicGuestMode() || !state.sessionId || !state.transcript.length) return;
+  const map = loadPublicSessionsMap();
+  map[state.sessionId] = {
+    id: state.sessionId,
+    title: el.chatTitle.textContent || "Suhbat",
+    updated_at: new Date().toISOString(),
+    history: sanitizeTranscriptForStorage(state.transcript),
+  };
+  savePublicSessionsMap(map);
+}
+
 async function refreshConfig() {
   const cfg = await fetchJson("/api/config");
   state.config = cfg;
@@ -1278,7 +1344,7 @@ async function refreshConfig() {
   el.statusDot.className = "dot " + (ready ? "ok" : "warn");
   el.statusText.textContent = ready ? "Tayyor" : "Sozlash kerak";
   el.setupBanner.classList.toggle("hidden", ready || isPublicGuest);
-  el.sessionsSection.classList.toggle("hidden", isPublicGuest);
+  el.sessionsSection.classList.remove("hidden");
   el.modelPill.classList.toggle("hidden", isPublicGuest);
   el.systemTabBtn.classList.toggle("hidden", isPublicGuest);
   el.modelLabel.textContent = cfg.model;
@@ -1314,12 +1380,21 @@ function renderSessionList(filterText = "") {
     del.textContent = "✕";
     del.addEventListener("click", async (e) => {
       e.stopPropagation();
-      await fetchJson(`/api/sessions/${encodeURIComponent(s.id)}`, { method: "DELETE" });
-      if (state.sessionId === s.id) {
-        startNewChat();
+      if (isPublicGuestMode()) {
+        const map = loadPublicSessionsMap();
+        delete map[s.id];
+        savePublicSessionsMap(map);
       } else {
-        await refreshSessions();
+        await fetchJson(`/api/sessions/${encodeURIComponent(s.id)}`, { method: "DELETE" });
       }
+      if (state.sessionId === s.id) {
+        state.sessionId = null;
+        state.transcript = [];
+        state.totalTokens = 0;
+        el.chatTitle.textContent = "Yangi suhbat";
+        rerenderFromTranscript();
+      }
+      await refreshSessions();
     });
 
     btn.append(title, del);
@@ -1328,12 +1403,49 @@ function renderSessionList(filterText = "") {
 }
 
 async function refreshSessions() {
+  if (isPublicGuestMode()) {
+    const map = loadPublicSessionsMap();
+    state.sessionsCache = Object.values(map)
+      .sort((a, b) => String(b?.updated_at || "").localeCompare(String(a?.updated_at || "")))
+      .map((s) => ({ id: s.id, title: s.title || "Suhbat", updated_at: s.updated_at }));
+    renderSessionList(el.sessionSearchInput.value);
+    return;
+  }
   const data = await fetchJson("/api/sessions");
   state.sessionsCache = data.sessions || [];
   renderSessionList(el.sessionSearchInput.value);
 }
 
 async function loadSession(sessionId) {
+  persistCurrentSessionLocal();
+  if (state.isBusy && state.abortController) {
+    state.abortController.abort();
+    state.abortController = null;
+    setStreamingUI(false);
+  }
+  if (isPublicGuestMode()) {
+    const localSession = loadPublicSessionsMap()[sessionId];
+    if (!localSession) {
+      await refreshSessions();
+      return;
+    }
+    state.sessionId = localSession.id;
+    state.totalTokens = 0;
+    state.editTruncateTo = null;
+    state.transcript = (localSession.history || []).map((item) => ({
+      role: item.role,
+      text: item.text || "",
+      attachments: item.attachments || [],
+      tool_steps: item.tool_steps || [],
+      sources: item.sources?.length ? item.sources : extractSourcesFromToolSteps(item.tool_steps),
+      images: item.images?.length ? item.images : extractImagesFromToolSteps(item.tool_steps),
+    }));
+    el.chatTitle.textContent = localSession.title || "Suhbat";
+    rerenderFromTranscript();
+    closeMobileMenu();
+    await refreshSessions();
+    return;
+  }
   const data = await fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}`);
   state.sessionId = data.id;
   state.totalTokens = 0;
@@ -1352,6 +1464,12 @@ async function loadSession(sessionId) {
 }
 
 function startNewChat() {
+  persistCurrentSessionLocal();
+  if (state.abortController) {
+    state.abortController.abort();
+    state.abortController = null;
+    setStreamingUI(false);
+  }
   state.sessionId = null;
   state.transcript = [];
   state.totalTokens = 0;
@@ -1405,6 +1523,14 @@ async function sendMessage(prompt, opts = {}) {
     rerenderFromTranscript();
   }
 
+  const historyFallback =
+    isPublicGuestMode() && state.sessionId && state.transcript.length > 0
+      ? state.transcript
+          .slice(-20)
+          .filter((item) => (item.role === "user" || item.role === "assistant") && String(item.text || "").trim())
+          .map((item) => ({ role: item.role, text: String(item.text).slice(0, 4000) }))
+      : null;
+
   setStreamingUI(true);
   el.promptInput.value = "";
   el.promptInput.style.height = "auto";
@@ -1441,6 +1567,7 @@ async function sendMessage(prompt, opts = {}) {
         session_id: state.sessionId,
         truncate_to: truncateTo,
         attachments: payloadAttachments,
+        history_fallback: historyFallback,
         canvas_context: state.canvas.open && el.canvasEditor.value.trim()
           ? { language: state.canvas.language, content: el.canvasEditor.value }
           : null,
@@ -1490,6 +1617,8 @@ async function sendMessage(prompt, opts = {}) {
         if (eventType === "session") {
           state.sessionId = payload.session_id;
           el.chatTitle.textContent = payload.title || "Suhbat";
+          persistCurrentSessionLocal();
+          refreshSessions().catch(() => {});
         } else if (eventType === "tool_start") {
           const card = createToolCard(payload);
           activeToolCards.set(payload.call_id, card);
@@ -1514,6 +1643,7 @@ async function sendMessage(prompt, opts = {}) {
             sources: payload.sources || [],
             images: payload.images || [],
           });
+          persistCurrentSessionLocal();
           updateStatsUI();
 
           const rendered = renderMarkdownSafe(replyText);
@@ -1566,8 +1696,10 @@ async function sendMessage(prompt, opts = {}) {
       slot.contentBox.textContent = `Xatolik: ${err.message}`;
     }
   } finally {
-    state.abortController = null;
-    setStreamingUI(false);
+    if (state.abortController === controller) {
+      state.abortController = null;
+      setStreamingUI(false);
+    }
     refreshSessions().catch(() => {});
   }
 }
@@ -2056,7 +2188,8 @@ async function enterApp() {
   el.loginOverlay.classList.add("hidden");
   el.appShell.classList.remove("hidden");
   el.logoutBtn.classList.toggle("hidden", !state.authEnabled);
-  await Promise.all([refreshConfig(), refreshSessions()]);
+  await refreshConfig();
+  await refreshSessions();
 }
 
 el.loginForm.addEventListener("submit", async (e) => {

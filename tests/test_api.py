@@ -279,7 +279,7 @@ class ApiAuthSecurityTestCase(unittest.TestCase):
 
                 chat_req = urllib.request.Request(
                     f"{base_url}/api/chat",
-                    data=b'{"message":"12 * 12?", "canvas_context": {"language": "html", "content": "<h1>Hi</h1>"}}',
+                    data=b'{"message":"12 * 12?", "canvas_context": {"language": "html", "content": "<h1>Hi</h1>"}, "history_fallback": [{"role": "user", "text": "Oldin gap"}]}',
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
@@ -290,6 +290,17 @@ class ApiAuthSecurityTestCase(unittest.TestCase):
                     self.assertIn('"sources"', chat_res)
                     self.assertIn('"images"', chat_res)
                     self.assertIn('"client_actions"', chat_res)
+
+                bad_hist_req = urllib.request.Request(
+                    f"{base_url}/api/chat",
+                    data=b'{"message":"hi", "history_fallback": "bad"}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as bad_hist_ctx:
+                    urllib.request.urlopen(bad_hist_req, timeout=5)
+                with bad_hist_ctx.exception:
+                    self.assertEqual(bad_hist_ctx.exception.code, 400)
 
                 img_dir = settings.generated_images_dir
                 img_dir.mkdir(parents=True, exist_ok=True)
