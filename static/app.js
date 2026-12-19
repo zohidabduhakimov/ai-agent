@@ -15,7 +15,17 @@ const DEFAULT_PREFS = {
   sound: false,
   tone: "balanced",
   language: "auto",
+  uzVoice: "madina",
 };
+
+const UZBEK_VOICES_DEFAULT = [
+  { id: "madina", label: "Madina", tag: "Ayol • Mayin", pitch: 1.12, rate: 0.98 },
+  { id: "zilola", label: "Zilola", tag: "Ayol • Yorqin", pitch: 1.04, rate: 1.02 },
+  { id: "laylo", label: "Laylo", tag: "Ayol • Sokin", pitch: 1.16, rate: 0.94 },
+  { id: "sardor", label: "Sardor", tag: "Erkak • Aniq", pitch: 0.86, rate: 0.98 },
+  { id: "jasur", label: "Jasur", tag: "Erkak • Jonli", pitch: 0.95, rate: 1.04 },
+  { id: "bobur", label: "Bobur", tag: "Erkak • Vazmin", pitch: 0.78, rate: 0.93 },
+];
 
 const MAX_ATTACHMENTS = 3;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -55,6 +65,9 @@ const state = {
   editTruncateTo: null,
   activeMode: "default",
   canvas: { open: false, language: "html", content: "", view: "code" },
+  ttsAudio: null,
+  ttsAbort: null,
+  ttsCache: new Map(),
 };
 
 const MODE_LABELS = {
@@ -153,6 +166,7 @@ const el = {
   soundToggle: document.getElementById("soundToggle"),
   toneSelect: document.getElementById("toneSelect"),
   languageSelect: document.getElementById("languageSelect"),
+  uzVoiceSelect: document.getElementById("uzVoiceSelect"),
   statMessages: document.getElementById("statMessages"),
   statWords: document.getElementById("statWords"),
   statTokens: document.getElementById("statTokens"),
@@ -191,6 +205,12 @@ function applyPrefs() {
   el.soundToggle.checked = Boolean(state.prefs.sound);
   el.toneSelect.value = state.prefs.tone || "balanced";
   el.languageSelect.value = state.prefs.language || "auto";
+  if (el.uzVoiceSelect) {
+    el.uzVoiceSelect.value = state.prefs.uzVoice || "madina";
+  }
+  document.querySelectorAll(".voice-chip[data-voice-id]").forEach((chip) => {
+    chip.classList.toggle("active", chip.getAttribute("data-voice-id") === (state.prefs.uzVoice || "madina"));
+  });
 }
 
 function buildThemePickers() {
@@ -859,6 +879,173 @@ function updateStatsUI() {
   el.exportChatBtn.classList.toggle("hidden", msgCount === 0);
 }
 
+function getUzbekVoices() {
+  const fromCfg = state.config?.uzbek_voices;
+  return Array.isArray(fromCfg) && fromCfg.length ? fromCfg : UZBEK_VOICES_DEFAULT;
+}
+
+function stopAllSpeech() {
+  if (state.ttsAbort) {
+    state.ttsAbort.abort();
+    state.ttsAbort = null;
+  }
+  if (state.ttsAudio) {
+    try {
+      state.ttsAudio.pause();
+      state.ttsAudio.currentTime = 0;
+    } catch {
+      // Ignore audio cleanup errors
+    }
+    state.ttsAudio = null;
+  }
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+  }
+  document.querySelectorAll(".msg-copy-btn.speaking").forEach((b) => {
+    b.classList.remove("speaking");
+    b.textContent = "🔊 O'qish";
+  });
+}
+
+function playBrowserSpeechFallback(plainText, voiceMeta, speakBtn) {
+  if (!("speechSynthesis" in window)) {
+    speakBtn.classList.remove("speaking");
+    speakBtn.textContent = "🔊 O'qish";
+    return;
+  }
+  const utter = new SpeechSynthesisUtterance(plainText);
+  if (state.prefs.language === "en") utter.lang = "en-US";
+  else if (state.prefs.language === "ru") utter.lang = "ru-RU";
+  else utter.lang = "uz-UZ";
+  utter.pitch = Number(voiceMeta?.pitch || 1.0);
+  utter.rate = Number(voiceMeta?.rate || 1.0);
+  utter.onend = () => {
+    speakBtn.classList.remove("speaking");
+    speakBtn.textContent = "🔊 O'qish";
+  };
+  utter.onerror = utter.onend;
+  speakBtn.classList.add("speaking");
+  speakBtn.textContent = "■ To'xtat";
+  window.speechSynthesis.speak(utter);
+}
+
+async function speakMessageWithVoice(rawText, voiceId, speakBtn) {
+  stopAllSpeech();
+  const plain = String(rawText || "")
+    .replace(/```[\s\S]*?```/g, " kod bloki ")
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, " $1 ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/[#*_`>|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 2000);
+  if (!plain) return;
+
+  const voices = getUzbekVoices();
+  const voiceMeta = voices.find((v) => v.id === voiceId) || voices[0];
+  const chosenId = voiceMeta.id;
+  const cacheKey = `${chosenId}:${plain}`;
+
+  speakBtn.classList.add("speaking");
+  speakBtn.textContent = "⏳ Ovoz...";
+
+  const playBlobUrl = (blobUrl) => {
+    const audio = new Audio(blobUrl);
+    state.ttsAudio = audio;
+    speakBtn.classList.add("speaking");
+    speakBtn.textContent = "■ To'xtat";
+    const done = () => {
+      if (state.ttsAudio === audio) state.ttsAudio = null;
+      speakBtn.classList.remove("speaking");
+      speakBtn.textContent = "🔊 O'qish";
+    };
+    audio.onended = done;
+    audio.onerror = done;
+    audio.play().catch(done);
+  };
+
+  if (state.ttsCache.has(cacheKey)) {
+    playBlobUrl(state.ttsCache.get(cacheKey));
+    return;
+  }
+
+  const controller = new AbortController();
+  state.ttsAbort = controller;
+  try {
+    const res = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({ text: plain, voice: chosenId }),
+    });
+    const ct = res.headers.get("Content-Type") || "";
+    if (!res.ok || !ct.startsWith("audio/")) {
+      throw new Error("TTS fallback");
+    }
+    const blob = await res.blob();
+    if (controller.signal.aborted) return;
+    const blobUrl = URL.createObjectURL(blob);
+    state.ttsCache.set(cacheKey, blobUrl);
+    playBlobUrl(blobUrl);
+  } catch (err) {
+    if (err.name === "AbortError") {
+      speakBtn.classList.remove("speaking");
+      speakBtn.textContent = "🔊 O'qish";
+      return;
+    }
+    playBrowserSpeechFallback(plain, voiceMeta, speakBtn);
+  } finally {
+    if (state.ttsAbort === controller) {
+      state.ttsAbort = null;
+    }
+  }
+}
+
+function createVoicePickerBar(rawText, speakBtn) {
+  const bar = document.createElement("div");
+  bar.className = "voice-picker-bar hidden";
+
+  const head = document.createElement("div");
+  head.className = "voice-picker-head";
+  const title = document.createElement("span");
+  title.textContent = "🎙 O'zbekcha ovozlar (6 ta):";
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "voice-picker-close";
+  closeBtn.textContent = "✕";
+  closeBtn.title = "Yopish";
+  closeBtn.addEventListener("click", () => bar.classList.add("hidden"));
+  head.append(title, closeBtn);
+
+  const grid = document.createElement("div");
+  grid.className = "voice-chip-grid";
+  const currentId = state.prefs.uzVoice || "madina";
+
+  for (const v of getUzbekVoices()) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "voice-chip" + (v.id === currentId ? " active" : "");
+    chip.setAttribute("data-voice-id", v.id);
+    const nameEl = document.createElement("strong");
+    const icon = v.tag?.startsWith("Erkak") ? "👨" : "👩";
+    nameEl.textContent = `${icon} ${v.label}`;
+    const tagEl = document.createElement("small");
+    tagEl.textContent = v.tag || "";
+    chip.append(nameEl, tagEl);
+    chip.addEventListener("click", () => {
+      state.prefs.uzVoice = v.id;
+      savePrefs(state.prefs);
+      applyPrefs();
+      speakMessageWithVoice(rawText, v.id, speakBtn);
+    });
+    grid.appendChild(chip);
+  }
+
+  bar.append(head, grid);
+  return bar;
+}
+
 function buildAssistantFooter(bubble, rawText, metaInfo = {}, userIndexForRegen = null) {
   if (!rawText) return;
   const footer = document.createElement("div");
@@ -883,39 +1070,24 @@ function buildAssistantFooter(bubble, rawText, metaInfo = {}, userIndexForRegen 
   const actions = document.createElement("div");
   actions.className = "msg-actions";
 
-  if ("speechSynthesis" in window) {
-    const speakBtn = document.createElement("button");
-    speakBtn.type = "button";
-    speakBtn.className = "msg-copy-btn";
-    speakBtn.textContent = "🔊 O'qish";
-    speakBtn.addEventListener("click", () => {
-      if (speakBtn.classList.contains("speaking")) {
-        window.speechSynthesis.cancel();
-        speakBtn.classList.remove("speaking");
-        speakBtn.textContent = "🔊 O'qish";
-        return;
-      }
-      window.speechSynthesis.cancel();
-      document.querySelectorAll(".msg-copy-btn.speaking").forEach((b) => {
-        b.classList.remove("speaking");
-        b.textContent = "🔊 O'qish";
-      });
-      const plain = rawText.replace(/```[\s\S]*?```/g, " kod bloki ").replace(/[#*_`>]/g, "");
-      const utter = new SpeechSynthesisUtterance(plain);
-      if (state.prefs.language === "en") utter.lang = "en-US";
-      else if (state.prefs.language === "ru") utter.lang = "ru-RU";
-      else utter.lang = "uz-UZ";
-      utter.onend = () => {
-        speakBtn.classList.remove("speaking");
-        speakBtn.textContent = "🔊 O'qish";
-      };
-      utter.onerror = utter.onend;
-      speakBtn.classList.add("speaking");
-      speakBtn.textContent = "■ To'xtat";
-      window.speechSynthesis.speak(utter);
+  const speakBtn = document.createElement("button");
+  speakBtn.type = "button";
+  speakBtn.className = "msg-copy-btn";
+  speakBtn.textContent = "🔊 O'qish";
+  const voiceBar = createVoicePickerBar(rawText, speakBtn);
+
+  speakBtn.addEventListener("click", () => {
+    if (speakBtn.classList.contains("speaking")) {
+      stopAllSpeech();
+      return;
+    }
+    document.querySelectorAll(".voice-picker-bar").forEach((elBar) => {
+      if (elBar !== voiceBar) elBar.classList.add("hidden");
     });
-    actions.appendChild(speakBtn);
-  }
+    voiceBar.classList.remove("hidden");
+    speakMessageWithVoice(rawText, state.prefs.uzVoice || "madina", speakBtn);
+  });
+  actions.appendChild(speakBtn);
 
   if (userIndexForRegen !== null && userIndexForRegen >= 0) {
     const regenBtn = document.createElement("button");
@@ -943,7 +1115,7 @@ function buildAssistantFooter(bubble, rawText, metaInfo = {}, userIndexForRegen 
   actions.appendChild(copyBtn);
 
   footer.append(meta, actions);
-  bubble.appendChild(footer);
+  bubble.append(footer, voiceBar);
 }
 
 function scrollToBottom() {
@@ -1417,6 +1589,7 @@ async function refreshSessions() {
 }
 
 async function loadSession(sessionId) {
+  stopAllSpeech();
   persistCurrentSessionLocal();
   if (state.isBusy && state.abortController) {
     state.abortController.abort();
@@ -1464,6 +1637,7 @@ async function loadSession(sessionId) {
 }
 
 function startNewChat() {
+  stopAllSpeech();
   persistCurrentSessionLocal();
   if (state.abortController) {
     state.abortController.abort();
@@ -2082,6 +2256,14 @@ el.languageSelect.addEventListener("change", () => {
   state.prefs.language = el.languageSelect.value;
   savePrefs(state.prefs);
 });
+
+if (el.uzVoiceSelect) {
+  el.uzVoiceSelect.addEventListener("change", () => {
+    state.prefs.uzVoice = el.uzVoiceSelect.value;
+    savePrefs(state.prefs);
+    applyPrefs();
+  });
+}
 
 el.temperatureInput.addEventListener("input", () => {
   el.temperatureValue.textContent = el.temperatureInput.value;

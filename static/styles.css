@@ -692,6 +692,87 @@ html, body {
   border-color: var(--accent);
 }
 
+.msg-bubble:has(.voice-picker-bar:not(.hidden)) .msg-actions,
+.msg-bubble:has(.msg-copy-btn.speaking) .msg-actions {
+  opacity: 1;
+}
+
+.voice-picker-bar {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+  animation: fadeUp 0.14s ease;
+}
+
+.voice-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.voice-picker-close {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0 4px;
+}
+
+.voice-picker-close:hover {
+  color: var(--text);
+}
+
+.voice-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.voice-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.voice-chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.voice-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent-soft);
+}
+
+.voice-chip small {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+@media (max-width: 600px) {
+  .voice-chip-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .msg-attachments {
   display: flex;
   flex-wrap: wrap;

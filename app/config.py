@@ -16,6 +16,15 @@ SUGGESTED_GEMINI_MODELS = [
     "gemini-3.7-flash",
 ]
 
+UZBEK_VOICES: list[dict] = [
+    {"id": "madina", "label": "Madina", "tag": "Ayol • Mayin", "gemini_voice": "Aoede", "pitch": 1.12, "rate": 0.98},
+    {"id": "zilola", "label": "Zilola", "tag": "Ayol • Yorqin", "gemini_voice": "Kore", "pitch": 1.04, "rate": 1.02},
+    {"id": "laylo", "label": "Laylo", "tag": "Ayol • Sokin", "gemini_voice": "Leda", "pitch": 1.16, "rate": 0.94},
+    {"id": "sardor", "label": "Sardor", "tag": "Erkak • Aniq", "gemini_voice": "Charon", "pitch": 0.86, "rate": 0.98},
+    {"id": "jasur", "label": "Jasur", "tag": "Erkak • Jonli", "gemini_voice": "Puck", "pitch": 0.95, "rate": 1.04},
+    {"id": "bobur", "label": "Bobur", "tag": "Erkak • Vazmin", "gemini_voice": "Fenrir", "pitch": 0.78, "rate": 0.93},
+]
+
 
 @dataclass
 class AppSettings:
@@ -230,5 +239,9 @@ def get_public_config(settings: AppSettings) -> dict:
         "temperature": settings.temperature,
         "custom_instructions": "" if (settings.public_chat_mode and not settings.auth_enabled) else settings.custom_instructions,
         "suggested_gemini_models": SUGGESTED_GEMINI_MODELS,
+        "uzbek_voices": [
+            {"id": v["id"], "label": v["label"], "tag": v["tag"], "pitch": v["pitch"], "rate": v["rate"]}
+            for v in UZBEK_VOICES
+        ],
         "sandbox_dir": str(settings.sandbox_dir),
     }

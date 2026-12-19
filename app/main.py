@@ -20,7 +20,7 @@ from app.config import (
     load_settings,
     update_env_settings,
 )
-from app.providers import ProviderAPIError, ProviderConfigError
+from app.providers import ProviderAPIError, ProviderConfigError, synthesize_uzbek_speech
 from app.storage import SQLiteSessionStore
 from app.tools import list_sandbox_files
 
@@ -413,6 +413,25 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.OK, get_public_config(updated))
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/tts":
+                text = body.get("text", "")
+                voice = body.get("voice", "madina")
+                if not isinstance(text, str) or not isinstance(voice, str):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "text va voice matn bo'lishi kerak."})
+                    return
+                try:
+                    wav_bytes = synthesize_uzbek_speech(
+                        text,
+                        voice,
+                        api_key=container.settings.gemini_api_key,
+                    )
+                    self._send_bytes(HTTPStatus.OK, "audio/wav", wav_bytes)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except (ProviderConfigError, ProviderAPIError) as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc), "fallback": "browser"})
                 return
 
             if path == "/api/chat":

@@ -1,20 +1,35 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from dataclasses import dataclass, field
+import hashlib
 import json
+import re
+import struct
+import threading
 from typing import Any, Protocol
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from app.config import AppSettings
+from app.config import UZBEK_VOICES, AppSettings
 from app.tools import ToolSpec
 
 MAX_ATTACHMENTS = 3
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_TEXT_FILE_CHARS = 80_000
+MAX_TTS_TEXT_CHARS = 2000
+MAX_TTS_CACHE = 40
 ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+TTS_MODELS = (
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.8-flash-tts",
+    "gemini-3.1-flash-tts-preview",
+)
+_UZBEK_VOICE_MAP: dict[str, dict[str, Any]] = {v["id"]: v for v in UZBEK_VOICES}
+_TTS_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+_TTS_CACHE_LOCK = threading.Lock()
 
 
 def normalize_attachments(raw: Any) -> list[dict[str, Any]]:
@@ -467,3 +482,106 @@ def build_provider(settings: AppSettings) -> LLMProvider:
         model=settings.model,
         temperature=settings.temperature,
     )
+
+
+def _clean_tts_text(raw_text: str) -> str:
+    text = re.sub(r"```[\s\S]*?```", " kod bloki ", str(raw_text or ""))
+    text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r" \1 ", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"[#*_`>|]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:MAX_TTS_TEXT_CHARS]
+
+
+def _ensure_wav_bytes(raw_bytes: bytes, mime_type: str = "") -> bytes:
+    if raw_bytes.startswith(b"RIFF") and len(raw_bytes) > 44:
+        return raw_bytes
+    rate = 24000
+    channels = 1
+    rate_match = re.search(r"rate=(\d+)", mime_type or "", re.IGNORECASE)
+    ch_match = re.search(r"channels=(\d+)", mime_type or "", re.IGNORECASE)
+    if rate_match:
+        rate = max(8000, min(96000, int(rate_match.group(1))))
+    if ch_match:
+        channels = max(1, min(2, int(ch_match.group(1))))
+    bits_per_sample = 16
+    byte_rate = rate * channels * bits_per_sample // 8
+    block_align = channels * bits_per_sample // 8
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(raw_bytes),
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        channels,
+        rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        len(raw_bytes),
+    )
+    return header + raw_bytes
+
+
+def synthesize_uzbek_speech(text: str, voice_id: str = "madina", *, api_key: str) -> bytes:
+    """Synthesize speech audio (WAV bytes) for one of the configured Uzbek voices."""
+    clean_voice = str(voice_id or "madina").strip().lower()
+    voice_meta = _UZBEK_VOICE_MAP.get(clean_voice)
+    if voice_meta is None:
+        raise ValueError(f"Noto'g'ri ovoz tanlandi: {clean_voice}")
+
+    clean_text = _clean_tts_text(text)
+    if not clean_text:
+        raise ValueError("O'qish uchun matn bo'sh.")
+
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise ProviderConfigError("GEMINI_API_KEY sozlanmagan.")
+
+    cache_key = (hashlib.sha256(clean_text.encode("utf-8")).hexdigest()[:16], clean_voice)
+    with _TTS_CACHE_LOCK:
+        cached = _TTS_CACHE.get(cache_key)
+        if cached is not None:
+            _TTS_CACHE.move_to_end(cache_key)
+            return cached
+
+    last_exc: Exception | None = None
+    for model_name in TTS_MODELS:
+        encoded_model = urllib.parse.quote(model_name, safe="")
+        url = f"{GeminiProvider.BASE_URL}/{encoded_model}:generateContent"
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": clean_text}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": voice_meta["gemini_voice"]}
+                    }
+                },
+            },
+        }
+        try:
+            data = _http_post_json(url, payload, headers={"x-goog-api-key": clean_key}, timeout=25)
+            candidates = data.get("candidates") or []
+            parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
+            for part in parts:
+                inline = part.get("inlineData") or part.get("inline_data")
+                if isinstance(inline, dict) and inline.get("data"):
+                    raw_audio = base64.b64decode(inline["data"])
+                    wav_bytes = _ensure_wav_bytes(raw_audio, str(inline.get("mimeType") or inline.get("mime_type") or ""))
+                    with _TTS_CACHE_LOCK:
+                        _TTS_CACHE[cache_key] = wav_bytes
+                        _TTS_CACHE.move_to_end(cache_key)
+                        while len(_TTS_CACHE) > MAX_TTS_CACHE:
+                            _TTS_CACHE.popitem(last=False)
+                    return wav_bytes
+            raise ProviderAPIError("TTS audio ma'lumoti bo'sh qaytdi.")
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    raise ProviderAPIError(f"Ovoz yaratishda xatolik: {last_exc}")

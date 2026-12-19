@@ -73,6 +73,23 @@ class ApiIntegrationTestCase(unittest.TestCase):
         self.assertTrue(cfg["has_gemini_key"])
         self.assertEqual(cfg["agent_owner"], "Abduhakimov Zohidjon")
         self.assertEqual(cfg["temperature"], 0.7)
+        self.assertEqual(len(cfg["uzbek_voices"]), 6)
+
+        with patch("app.main.synthesize_uzbek_speech", return_value=b"RIFF" + b"\x00" * 50) as mock_tts:
+            tts_req = urllib.request.Request(
+                f"{self.base_url}/api/tts",
+                data=json.dumps({"text": "Salom dunyo", "voice": "madina"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(tts_req, timeout=5) as tts_resp:
+                self.assertEqual(tts_resp.status, 200)
+                self.assertEqual(tts_resp.headers.get("Content-Type"), "audio/wav")
+                self.assertTrue(tts_resp.read().startswith(b"RIFF"))
+            mock_tts.assert_called_once()
+
+        bad_tts_status, _ = self._request("POST", "/api/tts", {"text": "Salom", "voice": "bad_voice"})
+        self.assertEqual(bad_tts_status, 400)
 
     def test_chat_and_session_lifecycle(self) -> None:
         status, raw = self._request("POST", "/api/chat", {"message": "12 * 12 nechchi?"})

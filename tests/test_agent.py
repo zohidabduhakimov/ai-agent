@@ -10,7 +10,10 @@ from app.providers import (
     OpenAICompatibleProvider,
     ProviderTurn,
     ToolCallRequest,
+    _clean_tts_text,
+    _ensure_wav_bytes,
     normalize_attachments,
+    synthesize_uzbek_speech,
 )
 
 
@@ -327,6 +330,36 @@ class AgentEngineTestCase(unittest.TestCase):
                     ("user", "Davom ettir"),
                 ],
             )
+
+    def test_uzbek_tts_six_voices_and_wav_wrapping(self) -> None:
+        import base64
+        from app.config import UZBEK_VOICES
+
+        self.assertEqual(len(UZBEK_VOICES), 6)
+        cleaned = _clean_tts_text("Salom **Zohid**! ```python\nprint(1)\n``` [link](https://example.com)")
+        self.assertNotIn("**", cleaned)
+        self.assertIn("kod bloki", cleaned)
+
+        pcm = b"\x00\x01" * 100
+        wrapped = _ensure_wav_bytes(pcm, "audio/l16; rate=24000; channels=1")
+        self.assertTrue(wrapped.startswith(b"RIFF"))
+        self.assertEqual(len(wrapped), 44 + len(pcm))
+
+        already_wav = b"RIFF" + b"\x00" * 44
+        self.assertEqual(_ensure_wav_bytes(already_wav, "audio/wav"), already_wav)
+
+        with self.assertRaises(ValueError):
+            synthesize_uzbek_speech("Salom", "unknown_voice", api_key="k")
+
+        mock_b64 = base64.b64encode(pcm).decode("ascii")
+        with patch("app.providers._http_post_json") as mock_post:
+            mock_post.return_value = {
+                "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "audio/l16; rate=24000", "data": mock_b64}}]}}]
+            }
+            wav_out = synthesize_uzbek_speech("Assalomu alaykum! Test unik matn 12345.", "sardor", api_key="test-key")
+        self.assertTrue(wav_out.startswith(b"RIFF"))
+        sent_voice = mock_post.call_args[0][1]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"]
+        self.assertEqual(sent_voice, "Charon")
 
 
 if __name__ == "__main__":
