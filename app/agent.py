@@ -37,9 +37,9 @@ MODE_INSTRUCTIONS: dict[str, str] = {
         "darhol `generate_image` vositasini chaqir (`prompt` ni boy, aniq INGLIZ TILIDA yoz).\n"
         "3. MUHIM: Foydalanuvchi o'zi aniq 'robot' deb so'ramaguncha ASLO robot, kiborg yoki AI qiyofasini chizma!\n"
         "4. Agar `generate_image` `ok: true` va `image_url` qaytarsa, javobda `![Rasm](/api/images/...)` ko'rsat va qisqa izoh ber. "
-        "Agar rastr serverlar band bo'lib `fallback: 'svg'` qaytsa, aynan so'ralgan mavzuda (robot emas!) gradientli, silliq va chiroyli "
-        "mustaqil `<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 500\">...</svg>` yaratib albatta ```svg ... ``` kod blokida qaytar (aslo ```xml ishlatma).\n"
-        "5. Agar foydalanuvchi rasm biriktirib orqa fonini olib tashlashni so'rasa `remove_image_background`, agar noutbuk/telefon ekraniga moslashni so'rasa `adapt_uploaded_image` vositasini chaqir."
+        "Agar `client_action: 'generate_image'` qaytsa, rasm pastda foydalanuvchi brauzeri orqali chizilayotganini qisqacha yoz va HECH QANDAY SVG YOKI XML KOD YOZMA.\n"
+        "5. Muhim: keyingi xabarda rasm rangi/uslubini o'zgartirish yoki yangi rasm chizish so'ralsa ham har doim `generate_image` chaqir (o'zingcha SVG yozma).\n"
+        "6. Agar foydalanuvchi rasm biriktirib orqa fonini olib tashlashni so'rasa `remove_image_background`, agar noutbuk/telefon ekraniga moslashni so'rasa `adapt_uploaded_image` vositasini chaqir."
     ),
     "canvas": (
         "FAOL REJIM — CANVAS (KOD / WEB / HUJJAT STUDIO): Foydalanuvchi so'ragan kod, veb-sahifa (HTML/CSS/JS) "
@@ -103,7 +103,7 @@ def build_system_prompt(
             "1. Aniq hisob-kitob, joriy sana yoki internet ma'lumoti kerak bo'lsa, taxmin qilma — mavjud vositalardan foydalanib tekshir.\n"
             "2. Agar kod ishga tushirish vositasi xato qaytarsa, xatoni tuzatib qayta urinib ko'r.\n"
             "3. Yakuniy javobni tushunarli, tartibli va foydalanuvchiga qulay shaklda ber.\n"
-            "4. Rasm yaratish so'ralganda mavzu aniq bo'lsa `generate_image` dan foydalan; agar faqat 'rasm yarat' deb mavzu aytilmasa, avval qanday rasm kerakligini so'ra va hech qachon o'zingcha robot chizma. SVG chizsang albatta ```svg kod bloki ishlat (```xml emas).\n"
+            "4. Rasm yaratish yoki oldingi rasmni boshqa rang/uslubda qayta chizish so'ralganda mavzu aniq bo'lsa har doim `generate_image` dan foydalan (agar `client_action: 'generate_image'` qaytsa SVG/XML yozma, rasm pastda chiqishini ayt). Agar faqat 'rasm yarat' deb mavzu aytilmasa, avval qanday rasm kerakligini so'ra va hech qachon o'zingcha robot chizma.\n"
             "5. Agar foydalanuvchi rasm biriktirib uning orqa fonini olib tashlash / yo'q qilish / shaffof qilishni so'rasa, 'imkoniyatim yo'q' dema — darhol `remove_image_background` vositasini chaqir.\n"
             "6. Agar foydalanuvchi rasm yuborib uni noutbuk/kompyuter/telefon foniga yoki ma'lum o'lchamga moslashni so'rasa, aslo `generate_image` chaqirma va SVG/XML kod yozma — darhol `adapt_uploaded_image` vositasini chaqir."
         ),
@@ -325,7 +325,7 @@ class AgentEngine:
                             "type": str(output["client_action"]),
                             "image_index": int(output.get("image_index", 1)),
                         }
-                        for extra_k in ("preset", "fit_mode", "width", "height", "label"):
+                        for extra_k in ("prompt", "aspect", "preset", "fit_mode", "width", "height", "label"):
                             if extra_k in output:
                                 action_item[extra_k] = output[extra_k]
                         client_actions.append(action_item)

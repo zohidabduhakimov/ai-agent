@@ -8,6 +8,9 @@ from app.tools import (
     ToolRegistry,
     _DDGResultParser,
     _detect_image_extension,
+    _generate_image_hf_space,
+    _generate_image_pollinations,
+    _gradio_sse_complete,
     _unwrap_ddg_url,
     adapt_uploaded_image,
     calculate,
@@ -157,9 +160,46 @@ class ToolsTestCase(unittest.TestCase):
                 side_effect=RuntimeError("404"),
             ):
                 fb_res = generate_image("snowy mountains", images_dir=images_dir)
-            self.assertFalse(fb_res["ok"])
-            self.assertEqual(fb_res["fallback"], "svg")
+            self.assertTrue(fb_res["ok"])
+            self.assertEqual(fb_res["kind"], "client_action")
+            self.assertEqual(fb_res["client_action"], "generate_image")
+            self.assertEqual(fb_res["prompt"], "snowy mountains")
+            self.assertGreater(fb_res["width"], 0)
+            self.assertGreater(fb_res["height"], 0)
             self.assertIn("robot", fb_res["note"].lower())
+
+    def test_pollinations_and_hf_space_rotation(self) -> None:
+        fake_jpeg = b"\xff\xd8\xff\xe0" + b"x" * 300
+        seen_urls: list[str] = []
+
+        def fake_poll_fetch(url: str, **_kwargs):
+            seen_urls.append(url)
+            if "model=flux" in url:
+                raise RuntimeError("HTTP 402")
+            return fake_jpeg
+
+        with patch("app.tools._fetch_http_bytes", side_effect=fake_poll_fetch):
+            out = _generate_image_pollinations("bmw car", 896, 512)
+        self.assertEqual(out, (fake_jpeg, ".jpg"))
+        self.assertEqual(len(seen_urls), 2)
+
+        def fake_sse(base: str, endpoint: str, payload: dict, **_kwargs):
+            if "black-forest-labs" in base:
+                raise RuntimeError("ZeroGPU quota")
+            return [{"url": f"{base}/gradio_api/file=/tmp/out.webp"}]
+
+        with patch("app.tools._gradio_sse_complete", side_effect=fake_sse), patch(
+            "app.tools._fetch_http_bytes", return_value=fake_jpeg
+        ):
+            hf_out = _generate_image_hf_space("mountain sunset", 896, 512)
+        self.assertEqual(hf_out, (fake_jpeg, ".jpg"))
+
+        with patch(
+            "app.tools._fetch_http_bytes",
+            side_effect=[b'{"event_id":"ev1"}', b'event: error\ndata: {"error":"busy"}\n\n'],
+        ):
+            with self.assertRaises(RuntimeError):
+                _gradio_sse_complete("https://example.hf.space", "/infer", {"data": []})
 
     def test_remove_image_background_server_and_client_fallback(self) -> None:
         import base64

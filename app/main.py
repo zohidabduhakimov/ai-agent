@@ -182,10 +182,34 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                 content_type += "; charset=utf-8"
             self._send_bytes(HTTPStatus.OK, content_type, target.read_bytes())
 
+        def _resolve_generated_image(self, path: str) -> Path | None:
+            if not path.startswith("/api/images/"):
+                return None
+            image_name = unquote(path[len("/api/images/"):]).strip("/")
+            if not re.fullmatch(r"img_[0-9a-f]{16,32}\.(?:png|jpe?g|webp)", image_name):
+                return None
+            images_root = container.settings.generated_images_dir.resolve()
+            target = (images_root / image_name).resolve()
+            if not target.is_relative_to(images_root) or not target.exists() or not target.is_file():
+                return None
+            return target
+
         def do_HEAD(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path in {"/", "/index.html", "/api/health"}:
                 self.send_response(HTTPStatus.OK)
+                self.end_headers()
+                return
+            if parsed.path.startswith("/api/images/"):
+                target = self._resolve_generated_image(parsed.path)
+                if target is None:
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.end_headers()
+                    return
+                mime_type, _ = mimetypes.guess_type(str(target))
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime_type or "application/octet-stream")
+                self.send_header("Content-Length", str(target.stat().st_size))
                 self.end_headers()
                 return
             self.send_response(HTTPStatus.NOT_FOUND)
@@ -287,13 +311,8 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path.startswith("/api/images/"):
-                image_name = unquote(path[len("/api/images/"):]).strip("/")
-                if not re.fullmatch(r"img_[0-9a-f]{16,32}\.(?:png|jpe?g|webp)", image_name):
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Image not found."})
-                    return
-                images_root = settings.generated_images_dir.resolve()
-                target = (images_root / image_name).resolve()
-                if not target.is_relative_to(images_root) or not target.exists() or not target.is_file():
+                target = self._resolve_generated_image(path)
+                if target is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Image not found."})
                     return
                 mime_type, _ = mimetypes.guess_type(str(target))
@@ -522,11 +541,27 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
                 self.close_connection = True
 
+                stream_lock = threading.Lock()
+                stop_keepalive = threading.Event()
+
+                def write_chunk(chunk: bytes) -> None:
+                    with stream_lock:
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            stop_keepalive.set()
+
+                def keepalive_loop() -> None:
+                    while not stop_keepalive.wait(8.0):
+                        write_chunk(b": keepalive\n\n")
+
                 def send_event(evt: dict[str, Any]) -> None:
                     evt_type = str(evt.get("type", "message"))
-                    chunk = _format_sse(evt_type, evt)
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
+                    write_chunk(_format_sse(evt_type, evt))
+
+                keepalive_thread = threading.Thread(target=keepalive_loop, daemon=True)
+                keepalive_thread.start()
 
                 engine = container.get_engine()
                 try:
@@ -548,6 +583,8 @@ def make_handler(container: AppContainer) -> type[BaseHTTPRequestHandler]:
                     send_event({"type": "error", "code": "bad_request", "error": str(exc)})
                 except Exception as exc:
                     send_event({"type": "error", "code": "internal_error", "error": str(exc)})
+                finally:
+                    stop_keepalive.set()
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."})

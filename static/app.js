@@ -29,6 +29,9 @@ const UZBEK_VOICES_DEFAULT = [
 
 const MAX_ATTACHMENTS = 3;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_RAW_IMAGE_BYTES = 20 * 1024 * 1024;
+const IMAGE_COMPRESS_TRIGGER_BYTES = 650 * 1024;
+const IMAGE_MAX_DIMENSION = 1920;
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 
 function loadPrefs() {
@@ -579,7 +582,7 @@ function isSafeGeneratedImageUrl(url) {
   );
 }
 
-function createGeneratedImageCard(imageUrl, altText = "Yaratilgan rasm", isTransparent = false) {
+function createGeneratedImageCard(imageUrl, altText = "Yaratilgan rasm", isTransparent = false, opts = {}) {
   const safeUrl = isSafeGeneratedImageUrl(imageUrl) ? String(imageUrl).trim() : "";
   const card = document.createElement("div");
   card.className = "svg-render-card generated-image-card";
@@ -591,6 +594,31 @@ function createGeneratedImageCard(imageUrl, altText = "Yaratilgan rasm", isTrans
   img.src = safeUrl;
   img.alt = altText || "Yaratilgan rasm";
   img.loading = "lazy";
+  if (safeUrl.startsWith("/api/images/")) {
+    img.addEventListener("error", () => {
+      if (img.dataset.handledError) return;
+      img.dataset.handledError = "1";
+      const wrap = document.createElement("div");
+      wrap.className = "thinking-line";
+      const span = document.createElement("span");
+      span.textContent = "Rasm server qayta ishga tushgani sababli eskirgan.";
+      wrap.appendChild(span);
+      const regenPrompt = String(opts.prompt || "").trim() || (altText && !/^rasm$/i.test(altText.trim()) ? altText.trim() : "");
+      if (regenPrompt && !isTransparent) {
+        const regenBtn = document.createElement("button");
+        regenBtn.type = "button";
+        regenBtn.className = "copy-btn";
+        regenBtn.textContent = "🔄 Qayta yaratish";
+        regenBtn.addEventListener("click", () => {
+          const parent = card.parentElement;
+          card.remove();
+          if (parent) runClientImageGenerate({ prompt: regenPrompt, width: 1024, height: 640 }, parent);
+        });
+        wrap.appendChild(regenBtn);
+      }
+      stage.replaceChildren(wrap);
+    });
+  }
   stage.appendChild(img);
 
   const bar = document.createElement("div");
@@ -851,6 +879,177 @@ async function runClientImageAdapt(attachment, act, containerBox) {
   }
 }
 
+const CLIENT_HF_IMAGE_SPACES = [
+  {
+    base: "https://black-forest-labs-flux-1-schnell.hf.space",
+    endpoint: "/infer",
+    buildArgs: (prompt, w, h, seed) => [prompt, seed, true, w, h, 4],
+  },
+  {
+    base: "https://evalstate-flux1-schnell.hf.space",
+    endpoint: "/infer",
+    buildArgs: (prompt, w, h, seed) => [prompt, seed, true, w, h, 4],
+  },
+  {
+    base: "https://multimodalart-flux-1-merged.hf.space",
+    endpoint: "/infer",
+    buildArgs: (prompt, w, h, seed) => [prompt, seed, true, w, h, 3.5, 4],
+  },
+];
+
+async function fetchPollinationsClientBlob(prompt, width, height) {
+  const encoded = encodeURIComponent(prompt);
+  const seed = Math.floor(Math.random() * 9_999_999) + 1;
+  for (const model of ["flux", "turbo"]) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 24000);
+    try {
+      const url = `https://image.pollinations.ai/prompt/${encoded}?model=${model}&width=${width}&height=${height}&nologo=true&seed=${seed}`;
+      const res = await fetch(url, { signal: ac.signal });
+      if (!res.ok) continue;
+      const blob = await res.blob();
+      if (blob.type.startsWith("image/") && blob.size > 1200) {
+        return blob;
+      }
+    } catch {
+      // Try next Pollinations model
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error("Pollinations javob bermadi");
+}
+
+async function fetchGradioSpaceClientBlob(prompt, width, height) {
+  const seed = Math.floor(Math.random() * 9_999_999) + 1;
+  for (const sp of CLIENT_HF_IMAGE_SPACES) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 28000);
+    try {
+      const callRes = await fetch(`${sp.base}/gradio_api/call${sp.endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data: sp.buildArgs(prompt, width, height, seed) }),
+        signal: ac.signal,
+      });
+      if (!callRes.ok) continue;
+      const callData = await callRes.json();
+      if (!callData?.event_id) continue;
+
+      const sseRes = await fetch(
+        `${sp.base}/gradio_api/call${sp.endpoint}/${encodeURIComponent(callData.event_id)}`,
+        { signal: ac.signal }
+      );
+      if (!sseRes.ok) continue;
+      const sseText = await sseRes.text();
+      let curEvent = "";
+      let imgUrl = "";
+      for (const line of sseText.split("\n")) {
+        if (line.startsWith("event:")) {
+          curEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:") && curEvent === "complete") {
+          const parsed = JSON.parse(line.slice(5).trim());
+          if (Array.isArray(parsed) && parsed[0]?.url && String(parsed[0].url).startsWith(sp.base + "/")) {
+            imgUrl = String(parsed[0].url);
+          }
+          break;
+        }
+      }
+      if (!imgUrl) continue;
+      const imgRes = await fetch(imgUrl, { signal: ac.signal });
+      if (!imgRes.ok) continue;
+      const blob = await imgRes.blob();
+      if (blob.type.startsWith("image/") && blob.size > 1200) {
+        return blob;
+      }
+    } catch {
+      // Try next Hugging Face Space
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error("HF Space serverlari band");
+}
+
+async function fetchClientGeneratedBlob(prompt, width, height) {
+  try {
+    return await fetchPollinationsClientBlob(prompt, width, height);
+  } catch {
+    return await fetchGradioSpaceClientBlob(prompt, width, height);
+  }
+}
+
+async function runClientImageGenerate(act, containerBox) {
+  const prompt = String(act?.prompt || "").trim();
+  if (!prompt || !containerBox) return;
+  const width = Math.max(256, Math.min(1280, Number(act?.width || 896)));
+  const height = Math.max(256, Math.min(1280, Number(act?.height || 512)));
+
+  const statusEl = document.createElement("div");
+  statusEl.className = "thinking-line";
+  statusEl.innerHTML = '<span class="spinner"></span><span>Rasm brauzer orqali yaratilmoqda...</span>';
+  containerBox.appendChild(statusEl);
+  scrollToBottom();
+
+  try {
+    const blob = await fetchClientGeneratedBlob(prompt, width, height);
+    statusEl.remove();
+
+    let currentUrl = URL.createObjectURL(blob);
+    const card = createGeneratedImageCard(currentUrl, prompt, false, { prompt });
+    const actionsEl = card.querySelector(".svg-bar-actions");
+    const dlLink = card.querySelector("a[download]");
+    const openLink = card.querySelector('a[target="_blank"]');
+    if (dlLink) dlLink.download = "ai-agent-rasm.png";
+
+    if (actionsEl) {
+      const regenBtn = document.createElement("button");
+      regenBtn.type = "button";
+      regenBtn.className = "copy-btn";
+      regenBtn.textContent = "🔄 Qayta chizish";
+      regenBtn.addEventListener("click", async () => {
+        regenBtn.disabled = true;
+        regenBtn.textContent = "⏳ Yaratilmoqda...";
+        try {
+          const nextBlob = await fetchClientGeneratedBlob(prompt, width, height);
+          const oldUrl = currentUrl;
+          currentUrl = URL.createObjectURL(nextBlob);
+          const imgEl = card.querySelector("img");
+          if (imgEl) imgEl.src = currentUrl;
+          if (dlLink) dlLink.href = currentUrl;
+          if (openLink) openLink.href = currentUrl;
+          URL.revokeObjectURL(oldUrl);
+        } catch {
+          regenBtn.textContent = "⚠ Band, qayta bosing";
+          setTimeout(() => {
+            regenBtn.textContent = "🔄 Qayta chizish";
+          }, 2200);
+          return;
+        } finally {
+          regenBtn.disabled = false;
+        }
+        regenBtn.textContent = "🔄 Qayta chizish";
+      });
+      actionsEl.prepend(regenBtn);
+    }
+    containerBox.appendChild(card);
+    scrollToBottom();
+  } catch {
+    statusEl.innerHTML = "";
+    const msg = document.createElement("span");
+    msg.textContent = "Bepul rasm generator navbati hozir band. Birozdan keyin qayta urinib ko'ring:";
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "copy-btn";
+    retryBtn.textContent = "🔄 Qayta urinish";
+    retryBtn.addEventListener("click", () => {
+      statusEl.remove();
+      runClientImageGenerate(act, containerBox);
+    });
+    statusEl.append(msg, retryBtn);
+  }
+}
+
 function extractImagesFromToolSteps(toolSteps) {
   const list = [];
   const seen = new Set();
@@ -898,7 +1097,9 @@ function renderMissingGeneratedImages(container, imagesList, replyText) {
     if (!isSafeGeneratedImageUrl(url)) continue;
     if (raw.includes(url)) continue;
     container.appendChild(
-      createGeneratedImageCard(url, item?.prompt || "Yaratilgan rasm", Boolean(item?.transparent))
+      createGeneratedImageCard(url, item?.prompt || "Yaratilgan rasm", Boolean(item?.transparent), {
+        prompt: item?.prompt || "",
+      })
     );
   }
 }
@@ -1363,6 +1564,82 @@ function renderAttachmentTray() {
   });
 }
 
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Faylni o'qib bo'lmadi"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function optimizeImageAttachment(file) {
+  if (file.type === "image/gif" || file.size <= IMAGE_COMPRESS_TRIGGER_BYTES) {
+    if (file.size > MAX_IMAGE_BYTES) {
+      throw new Error(`${file.name}: rasm hajmi 5 MB dan katta.`);
+    }
+    const dataUrl = await readFileAsDataUrl(file);
+    return { dataUrl, mimeType: file.type };
+  }
+
+  const objUrl = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = objUrl;
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error("Rasmni ochib bo'lmadi"));
+    });
+    const srcW = img.naturalWidth || img.width;
+    const srcH = img.naturalHeight || img.height;
+    const scale = Math.min(1, IMAGE_MAX_DIMENSION / Math.max(srcW, srcH, 1));
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = dstW;
+    canvas.height = dstH;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, dstW, dstH);
+
+    let hasAlpha = false;
+    if (file.type === "image/png" || file.type === "image/webp") {
+      try {
+        const px = ctx.getImageData(0, 0, dstW, dstH).data;
+        const step = Math.max(4, Math.floor(px.length / 8000) * 4);
+        for (let i = 3; i < px.length; i += step) {
+          if (px[i] < 245) {
+            hasAlpha = true;
+            break;
+          }
+        }
+      } catch {
+        hasAlpha = false;
+      }
+    }
+
+    let outMime = hasAlpha ? "image/png" : "image/jpeg";
+    let blob = await new Promise((resolve) =>
+      canvas.toBlob(resolve, outMime, outMime === "image/jpeg" ? 0.86 : undefined)
+    );
+    if (!blob || (blob.size > 2_500_000 && outMime === "image/png")) {
+      outMime = "image/jpeg";
+      blob = await new Promise((resolve) => canvas.toBlob(resolve, outMime, 0.84));
+    }
+    if (!blob || blob.size > MAX_IMAGE_BYTES) {
+      if (file.size <= MAX_IMAGE_BYTES) {
+        const dataUrl = await readFileAsDataUrl(file);
+        return { dataUrl, mimeType: file.type };
+      }
+      throw new Error(`${file.name}: rasm hajmi juda katta.`);
+    }
+    const dataUrl = await readFileAsDataUrl(blob);
+    return { dataUrl, mimeType: outMime };
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
 async function addFiles(fileList) {
   for (const file of Array.from(fileList || [])) {
     if (state.pendingAttachments.length >= MAX_ATTACHMENTS) {
@@ -1370,24 +1647,23 @@ async function addFiles(fileList) {
       break;
     }
     if (ALLOWED_IMAGE_MIMES.has(file.type)) {
-      if (file.size > MAX_IMAGE_BYTES) {
-        alert(`${file.name}: rasm hajmi 5 MB dan katta.`);
+      if (file.size > MAX_RAW_IMAGE_BYTES) {
+        alert(`${file.name}: rasm hajmi 20 MB dan katta.`);
         continue;
       }
-      const dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ""));
-        reader.onerror = () => reject(new Error("Faylni o'qib bo'lmadi"));
-        reader.readAsDataURL(file);
-      });
-      const base64 = dataUrl.split(",")[1] || "";
-      state.pendingAttachments.push({
-        kind: "image",
-        name: file.name || "rasm.png",
-        mime_type: file.type,
-        data: base64,
-        previewUrl: dataUrl,
-      });
+      try {
+        const { dataUrl, mimeType } = await optimizeImageAttachment(file);
+        const base64 = dataUrl.split(",")[1] || "";
+        state.pendingAttachments.push({
+          kind: "image",
+          name: file.name || "rasm.jpg",
+          mime_type: mimeType,
+          data: base64,
+          previewUrl: dataUrl,
+        });
+      } catch (err) {
+        alert(err?.message || `${file.name}: rasmni yuklab bo'lmadi.`);
+      }
     } else if (file.size <= 250_000) {
       const text = await file.text();
       state.pendingAttachments.push({
@@ -1861,26 +2137,29 @@ async function sendMessage(prompt, opts = {}) {
       : { kind: "text", name: att.name, text: att.text }
   );
 
-  try {
+  const requestBody = JSON.stringify({
+    message: clean,
+    session_id: state.sessionId,
+    truncate_to: truncateTo,
+    attachments: payloadAttachments,
+    history_fallback: historyFallback,
+    canvas_context: state.canvas.open && el.canvasEditor.value.trim()
+      ? { language: state.canvas.language, content: el.canvasEditor.value }
+      : null,
+    preferences: {
+      tone: state.prefs.tone,
+      language: state.prefs.language,
+      mode: state.activeMode,
+    },
+  });
+
+  let receivedAnyEvent = false;
+  const runStreamOnce = async () => {
     const res = await fetch("/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: controller.signal,
-      body: JSON.stringify({
-        message: clean,
-        session_id: state.sessionId,
-        truncate_to: truncateTo,
-        attachments: payloadAttachments,
-        history_fallback: historyFallback,
-        canvas_context: state.canvas.open && el.canvasEditor.value.trim()
-          ? { language: state.canvas.language, content: el.canvasEditor.value }
-          : null,
-        preferences: {
-          tone: state.prefs.tone,
-          language: state.prefs.language,
-          mode: state.activeMode,
-        },
-      }),
+      body: requestBody,
     });
 
     if (res.status === 401) {
@@ -1916,6 +2195,7 @@ async function sendMessage(prompt, opts = {}) {
           }
         }
         if (!dataLine) continue;
+        receivedAnyEvent = true;
         const payload = JSON.parse(dataLine);
 
         if (eventType === "session") {
@@ -1954,6 +2234,10 @@ async function sendMessage(prompt, opts = {}) {
           if (rendered) slot.contentBox.appendChild(rendered);
           renderMissingGeneratedImages(slot.contentBox, payload.images, replyText);
           for (const act of payload.client_actions || []) {
+            if (act?.type === "generate_image") {
+              runClientImageGenerate(act, slot.contentBox);
+              continue;
+            }
             const targetIdx = Math.max(0, Number(act?.image_index || 1) - 1);
             const att = effectiveImageContext[targetIdx] || effectiveImageContext[0];
             if (!att) continue;
@@ -1992,13 +2276,41 @@ async function sendMessage(prompt, opts = {}) {
         }
       }
     }
+  };
+
+  try {
+    try {
+      await runStreamOnce();
+    } catch (firstErr) {
+      const isTransientNetwork =
+        !receivedAnyEvent &&
+        firstErr?.name !== "AbortError" &&
+        /failed to fetch|networkerror|load failed/i.test(String(firstErr?.message || ""));
+      if (!isTransientNetwork) throw firstErr;
+      const span = thinkingDiv.querySelector("span:last-child");
+      if (span) span.textContent = "Serverga qayta ulanilmoqda...";
+      await new Promise((r) => setTimeout(r, 1500));
+      if (controller.signal.aborted) throw firstErr;
+      await runStreamOnce();
+    }
   } catch (err) {
     thinkingDiv.remove();
     if (err.name === "AbortError") {
       slot.contentBox.textContent = "Javob berish to'xtatildi.";
     } else {
       slot.bubble.classList.add("error-bubble");
-      slot.contentBox.textContent = `Xatolik: ${err.message}`;
+      const errMsg = document.createElement("div");
+      errMsg.textContent = `Xatolik: ${err.message}. Internet yoki server uyg'onishini tekshirib qayta urining.`;
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "copy-btn";
+      retryBtn.style.marginTop = "8px";
+      retryBtn.textContent = "↻ Qayta yuborish";
+      retryBtn.addEventListener("click", () => {
+        if (state.isBusy) return;
+        sendMessage(clean, { attachmentsOverride: rawAttachments, truncateTo: userIndex });
+      });
+      slot.contentBox.replaceChildren(errMsg, retryBtn);
     }
   } finally {
     if (state.abortController === controller) {

@@ -335,6 +335,15 @@ class ApiAuthSecurityTestCase(unittest.TestCase):
                     self.assertEqual(img_resp.headers.get("Content-Type"), "image/png")
                     self.assertEqual(img_resp.read(), sample_png)
 
+                head_req = urllib.request.Request(
+                    f"{base_url}/api/images/img_0123456789abcdef0123.png",
+                    method="HEAD",
+                )
+                with urllib.request.urlopen(head_req, timeout=5) as head_resp:
+                    self.assertEqual(head_resp.status, 200)
+                    self.assertEqual(head_resp.headers.get("Content-Type"), "image/png")
+                    self.assertEqual(head_resp.headers.get("Content-Length"), str(len(sample_png)))
+
                 for bad_path in ("/api/images/not_valid.png", "/api/images/../agent.db"):
                     with self.assertRaises(urllib.error.HTTPError) as bad_ctx:
                         urllib.request.urlopen(f"{base_url}{bad_path}", timeout=5)

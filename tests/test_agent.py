@@ -396,6 +396,35 @@ class AgentEngineTestCase(unittest.TestCase):
         self.assertEqual(res["client_actions"][0]["type"], "adapt_image")
         self.assertEqual((res["client_actions"][0]["width"], res["client_actions"][0]["height"]), (1920, 1080))
 
+    def test_generate_image_client_action_forwarding(self) -> None:
+        class FakeGenImgProvider(FakeToolProvider):
+            def generate(self, messages, *, system_prompt, tools):
+                self._step += 1
+                if self._step == 1:
+                    return ProviderTurn(
+                        text="",
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="call_img",
+                                name="generate_image",
+                                arguments={"prompt": "black bmw sports car", "aspect": "landscape"},
+                            )
+                        ],
+                        raw_message={"role": "assistant", "tool_call": "generate_image"},
+                    )
+                return ProviderTurn(text="Rasm tayyor!", tool_calls=[], raw_message={"role": "assistant", "text": "ok"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            s = AppSettings(sandbox_dir=Path(tmp), data_dir=Path(tmp))
+            with patch("app.tools._generate_image_pollinations", side_effect=RuntimeError("402")), patch(
+                "app.tools._generate_image_hf_space", side_effect=RuntimeError("quota")
+            ):
+                res = AgentEngine(s, provider=FakeGenImgProvider()).run_turn("qora BMW rasmini yasab ber")
+        self.assertEqual(res["client_actions"][0]["type"], "generate_image")
+        self.assertEqual(res["client_actions"][0]["prompt"], "black bmw sports car")
+        self.assertGreater(res["client_actions"][0]["width"], 0)
+        self.assertGreater(res["client_actions"][0]["height"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

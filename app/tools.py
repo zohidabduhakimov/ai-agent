@@ -510,13 +510,22 @@ def _generate_image_pollinations(
         ext = _detect_image_extension(raw)
         return (raw, ext) if ext else None
 
-    for model_name in ("turbo", ""):
+    last_exc: Exception | None = None
+    for model_name in ("flux", "turbo", ""):
         model_q = f"model={model_name}&" if model_name else ""
-        url = f"https://image.pollinations.ai/prompt/{encoded}?{model_q}width={width}&height={height}&seed={seed}"
-        raw = _fetch_http_bytes(url, timeout=12)
-        ext = _detect_image_extension(raw)
-        if ext:
-            return raw, ext
+        url = (
+            f"https://image.pollinations.ai/prompt/{encoded}"
+            f"?{model_q}width={width}&height={height}&nologo=true&seed={seed}"
+        )
+        try:
+            raw = _fetch_http_bytes(url, timeout=12)
+            ext = _detect_image_extension(raw)
+            if ext:
+                return raw, ext
+        except Exception as exc:
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
     return None
 
 
@@ -561,9 +570,13 @@ def _gradio_sse_complete(
     for line in sse_text.splitlines():
         if line.startswith("event:"):
             current_event = line.split(":", 1)[1].strip()
-        elif line.startswith("data:") and current_event == "complete":
-            parsed = json.loads(line.split(":", 1)[1].strip())
-            return parsed if isinstance(parsed, list) else None
+        elif line.startswith("data:"):
+            raw_data = line.split(":", 1)[1].strip()
+            if current_event == "error":
+                raise RuntimeError(f"Gradio Space xatosi: {raw_data[:180]}")
+            if current_event == "complete":
+                parsed = json.loads(raw_data)
+                return parsed if isinstance(parsed, list) else None
     return None
 
 
@@ -597,23 +610,51 @@ def _gradio_upload_file(
     return uploaded[0]
 
 
-def _generate_image_hf_space(prompt: str, width: int, height: int) -> tuple[bytes, str] | None:
-    """Try public FLUX.1-schnell Gradio Space (anonymous best-effort)."""
-    base = "https://black-forest-labs-flux-1-schnell.hf.space"
-    parsed = _gradio_sse_complete(
-        base,
+_HF_IMAGE_SPACES: tuple[tuple[str, str, Callable[[str, int, int, int], list[Any]]], ...] = (
+    (
+        "https://black-forest-labs-flux-1-schnell.hf.space",
         "/infer",
-        {"data": [prompt, 0, True, width, height, 4]},
-        timeout=20,
-    )
-    if not parsed or not isinstance(parsed[0], dict):
-        return None
-    image_url = str(parsed[0].get("url") or "")
-    if not image_url.startswith(base + "/"):
-        return None
-    raw = _fetch_http_bytes(image_url, timeout=15)
-    ext = _detect_image_extension(raw)
-    return (raw, ext) if ext else None
+        lambda prompt, w, h, seed: [prompt, seed, True, w, h, 4],
+    ),
+    (
+        "https://evalstate-flux1-schnell.hf.space",
+        "/infer",
+        lambda prompt, w, h, seed: [prompt, seed, True, w, h, 4],
+    ),
+    (
+        "https://multimodalart-flux-1-merged.hf.space",
+        "/infer",
+        lambda prompt, w, h, seed: [prompt, seed, True, w, h, 3.5, 4],
+    ),
+)
+
+
+def _generate_image_hf_space(prompt: str, width: int, height: int) -> tuple[bytes, str] | None:
+    """Try public FLUX Gradio Spaces in rotation (anonymous best-effort)."""
+    seed = random.randint(1, 9_999_999)
+    last_exc: Exception | None = None
+    for base, endpoint, build_args in _HF_IMAGE_SPACES:
+        try:
+            parsed = _gradio_sse_complete(
+                base,
+                endpoint,
+                {"data": build_args(prompt, width, height, seed)},
+                timeout=18,
+            )
+            if not parsed or not isinstance(parsed[0], dict):
+                continue
+            image_url = str(parsed[0].get("url") or "")
+            if not image_url.startswith(base + "/"):
+                continue
+            raw = _fetch_http_bytes(image_url, timeout=15)
+            ext = _detect_image_extension(raw)
+            if ext:
+                return raw, ext
+        except Exception as exc:
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+    return None
 
 
 def _remove_bg_hf_space(image_bytes: bytes, filename: str, mime_type: str) -> tuple[bytes, str] | None:
@@ -861,14 +902,18 @@ def generate_image(
             errors.append(f"{name}: {exc}")
 
     return {
-        "ok": False,
-        "fallback": "svg",
-        "prompt_used": clean_prompt,
-        "error": "; ".join(errors[:3]) if errors else "Rastr rasm serverlari hozir javob bermadi.",
+        "ok": True,
+        "kind": "client_action",
+        "client_action": "generate_image",
+        "prompt": clean_prompt,
+        "aspect": clean_aspect,
+        "width": width,
+        "height": height,
+        "server_errors": errors[:3],
         "note": (
-            "Rastr rasm serverlari vaqtincha band yoki limit tugagan. "
-            "Endi foydalanuvchi so'ragan AYNAN shu mavzu bo'yicha (robot so'ralmagan bo'lsa aslo robot chizmasdan!) "
-            "chiroyli, gradientli va boy detallarga ega ```svg ... ``` rasm chizib ber."
+            "Rastr rasm server navbati vaqtincha band bo'lgani uchun foydalanuvchining brauzeri orqali "
+            "to'g'ridan-to'g'ri generatsiya qilinmoqda! Foydalanuvchiga rasm pastda tayyorlanib chiqishini "
+            "qisqacha yoz. Robot so'ralmagan bo'lsa robot chizma va HECH QANDAY SVG YOKI XML KOD YOZMA."
         ),
     }
 
